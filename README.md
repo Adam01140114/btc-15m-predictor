@@ -11,6 +11,7 @@ Predicts whether Bitcoin will be up or down at the end of each 15-minute Polymar
 | Can it predict the 15-minute direction better than 50%? | **Yes: 54.2%.** Tested on 7,124 real Polymarket windows (Sep 11 – Nov 24, 2026) never used to build it. On its confident calls (≥5% edge), it's right 57%. |
 | Does that make money on Polymarket? | **Not at the prices you can actually get.** Market makers price the same information in within ~10–20 seconds of each window opening. Betting at the first price recorded after the open lost 0.4% per bet (11–20 s) and 7.3% (21–30 s) after the 2.5% taker fee. |
 | What would have to be true to profit? | Your venue's price must lag the model, mostly in the first seconds after the open. That wasn't true on the global Polymarket book. **Polymarket US has its own order book and might differ.** The trade log in the app is built to measure exactly that. |
+| Did round 2 (better models, more data, smarter bet selection) fix it? | **No.** See [Round 2](#round-2-dec-2026-trying-to-perfect-it). The remaining question, sub-second timing around the open, needs the live recorder's data. |
 
 This is research on past data, not financial advice. Expect to lose the fee on most bets unless your own logged trades show otherwise.
 
@@ -44,6 +45,30 @@ Against Polymarket prices (taker fee 0.05 × p × (1−p), plus a 0.5¢ spread, 
 
 The tempting "+9% per bet at the open" seen when using the last price recorded before the open is an artifact. Those prices are up to a minute old, and you couldn't actually have traded at them with the information the model uses.
 
+## Round 2 (Dec 2026): trying to perfect it
+
+Ideas tested from a full quant-system plan, all against real Polymarket prices recorded after each decision:
+
+| Idea | Result |
+|---|---|
+| **Bet whichever side has the better expected value** (including underdogs), at **every minute** of the window (0–14), at three fee levels: global 0.05, US app 0.11, US API ≈0.021 | **No setting made money.** All 90 combinations lost on the first half of the period, where a setting would be chosen. The best one (minute 7, US-API fee) also lost on the second half: −0.7% per bet, 95% range −1.6¢ to +1.0¢ per share. Buying underdogs made results worse. |
+| **Gradient-boosted trees** (built from scratch) and an **average of boosted trees and logistic** | Accuracy 54.03% → 54.17% (2021–Aug 2026). A sliver. |
+| **New data:** ETH moves and ETH-vs-BTC lead, futures premium and its change, futures taker flow, open interest 1 h / 4 h, taker and account long/short ratios | No gain: 54.13% vs 54.13% (logistic) and 54.21% vs 54.23% (average), 2023–Aug 2026. |
+| **Qualification test:** ≥1,000 trades, profit factor > 1.25, drawdown < 10%, bootstrap lower bound > 0, profitable with +1¢ slippage and in both halves | **Fails every test except trade count.** Averaged model, at the open, global fee: 2,614 trades, 43.6% wins, −6.0% per bet, profit −2.8¢ per share (95% range −4.8¢ to −0.9¢). $1,000 at $10 a bet goes to $0; ¼-Kelly capped at 1% ends at $149. |
+
+**Conclusion:** better predictions don't help, because Polymarket's price already contains them within seconds. The one untested lever is **speed**. In the last seconds before the open, live Binance trades already show most of the "head start" before market makers reprice. Testing that needs second-by-second order-book history, which doesn't exist publicly, so the recorder below collects it.
+
+### Record second-by-second data (run it for 2–4 weeks)
+
+```bash
+node src/record_live.mjs        # Polymarket order book (4×/s) + Binance trades (per second) + outcomes → data/live/
+node src/replay_live.mjs 0.05 0.02 10   # fee rate, required edge, shares: profit if you decide 10/5/2 s before the open or 0.25–30 s after
+```
+
+The replay rebuilds the forming minute from the recorded seconds, so pre-open decisions see exactly what a bot would have seen. It buys only if enough shares were offered at that moment. Expect about 96 windows a day; you need roughly 1,000+ windows (10+ days) before results mean anything. Run it on an always-on machine (e.g. a Mac: `nohup node src/record_live.mjs > recorder.log 2>&1 &`).
+
+If an edge shows up at sub-second speed, it could only be captured by an automated bot using the Polymarket US API, not by hand. App taker fees are 4–5× higher than API fees after the current rebate. The recorder currently captures the global order book, because Polymarket US market data requires your API key.
+
 ## The web app (`web/`)
 
 A single page that works on a phone. It pulls live 1-minute candles from Binance's public data mirror and Polymarket's global order book.
@@ -75,9 +100,25 @@ node --max-old-space-size=8192 src/export_model.mjs            # retrain on the 
 
 Pass `-1` (one minute before the open) or `5` / `10` (minutes into the window) to `research`, `evaluate_polymarket` and `fresh_prices` to test other entry times. Plain Node.js 18+, no packages.
 
-## Polymarket facts used (checked Nov 25, 2026)
+Round 2 scripts:
 
+```bash
+SYMBOL=ETHUSDT node src/download_binance.mjs 2019-01      # ETH 1-minute candles
+MARKET=um node src/download_binance.mjs 2019-01           # BTC perpetual-futures 1-minute candles
+node src/download_metrics.mjs                             # 5-minute open interest and long/short ratios (since Dec 2021)
+node --max-old-space-size=12288 src/scan_entries.mjs      # every entry minute × both sides × three fee levels, split-half
+node --max-old-space-size=12288 src/compare_models.mjs [--extras]   # logistic vs boosted trees vs average, walk-forward
+node --max-old-space-size=12288 src/qualify.mjs --model avg --lag 0 --fee 0.05 --margin 0.02   # deployment qualification
+```
+
+## Polymarket facts used
+
+Global Polymarket (checked Nov 25, 2026):
 - **Settlement:** Chainlink BTC/USD 60-second TWAP stream. Up wins if the final price is ≥ the price at the window start (ties go to Up).
 - **Fees:** taker-only, fee per share = 0.05 × p × (1 − p), so 1.25¢ at a 50¢ price. It was 0.01 until about late October 2026. Limit (maker) orders pay no fee.
 - **Windows:** every :00/:15/:30/:45. Minimum order is 5 shares; tick size 0.1¢.
-- **Polymarket US:** has its own order book and app. Its fees for these markets weren't confirmed.
+
+Polymarket US (from docs.polymarket.us, checked Dec 7, 2026):
+- **Settlement:** CF Benchmarks BRTI. The open and close are each the average of 60 per-second prices in the minute before the boundary; Up pays if close ≥ open. Trading opens about 90 s before each window.
+- **Taker fee:** Θ × shares × p × (1 − p). For app/web trades, Θ = 0.11 below $10K 30-day volume (2.75¢ per share at 50¢), falling to 0.0695 at $250K+. For API trades, Θ = 0.0695 with a 70% rebate through Dec 31, 2026 (≈0.5¢ per share at 50¢). Fees round to the nearest cent per trade.
+- **Market data:** the REST and WebSocket endpoints at api.polymarket.us need API-key signing.

@@ -2,6 +2,8 @@
 // archives for the current month) and stores them as compact binary columns in data/.
 // Binance is used because its candles include taker-buy volume (who was aggressive: buyers or sellers).
 // Usage: node src/download_binance.mjs [startYYYY-MM]
+//   SYMBOL=ETHUSDT node src/download_binance.mjs 2019-01      other spot pairs
+//   MARKET=um node src/download_binance.mjs 2019-01           USD-M perpetual futures candles
 import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,9 +11,10 @@ import { inflateRawSync } from 'node:zlib';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const DATA = join(ROOT, 'data');
-const CACHE = join(DATA, 'binance_zip');
+const MARKET = process.env.MARKET || 'spot';
+const CACHE = join(DATA, 'binance_zip', MARKET === 'spot' ? '' : MARKET);
 mkdirSync(CACHE, { recursive: true });
-const BASE = 'https://data.binance.vision/data/spot';
+const BASE = MARKET === 'um' ? 'https://data.binance.vision/data/futures/um' : 'https://data.binance.vision/data/spot';
 const SYMBOL = process.env.SYMBOL || 'BTCUSDT';
 const START = process.argv[2] || '2019-01';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -95,7 +98,7 @@ for (let i = 0; i < n; i++) {
     filled++;
   }
 }
-const out = join(DATA, `${SYMBOL.toLowerCase()}_1m`);
+const out = join(DATA, `${SYMBOL.toLowerCase()}${MARKET === 'spot' ? '' : `_${MARKET}`}_1m`);
 mkdirSync(out, { recursive: true });
 for (const [name, arr] of Object.entries(cols)) writeFileSync(join(out, `${name}.bin`), Buffer.from(arr.buffer));
 const meta = { symbol: SYMBOL, firstMinute: first, minutes: n, first: new Date(first * 60000).toISOString(), last: new Date(last * 60000).toISOString(), archives: files, missingArchives: missing, filledMinutes: filled, types: Object.fromEntries(Object.entries(cols).map(([k, v]) => [k, v.constructor.name])) };

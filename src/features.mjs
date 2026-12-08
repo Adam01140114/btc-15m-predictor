@@ -10,7 +10,9 @@
 export const RET_LAGS = [1, 2, 3, 5, 10, 15, 30, 60, 240, 1440];
 export const IMB_LAGS = [1, 5, 15, 60, 240];
 
-export function featureNames(lag = 0) {
+export const EXTRA_NAMES = ['ethRet1', 'ethRet5', 'ethRet15', 'ethLead15', 'basis', 'basisChg15', 'futImb5', 'futImb15', 'oiChg1h', 'oiChg4h', 'takerLS', 'accLSChg1h'];
+
+export function featureNames(lag = 0, extras = false) {
   return [
     'head', 'prevWindow',
     ...RET_LAGS.map((k) => `ret${k}`),
@@ -18,10 +20,41 @@ export function featureNames(lag = 0) {
     'volZ15', 'tradesZ15', 'volRatio', 'range60', 'range240', 'sma60', 'sma240', 'sma1440',
     'barPos', 'barRange', 'hourSin', 'hourCos', 'weekend',
     ...(lag > 0 ? ['dist', 'distLast'] : []),
+    ...(extras ? EXTRA_NAMES : []),
   ];
 }
 
-export function buildDataset(d, { lag = 0 } = {}) {
+// Extra series aligned to the BTC spot minutes (NaN where missing): ETH spot close, BTC perpetual
+// futures close/volume/taker-buy volume, and 5-minute open interest and long/short ratios.
+export async function loadExtras(d) {
+  const { loadMinutes, ROOT } = await import('./data.mjs');
+  const { readFileSync, existsSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const align = (src, field) => {
+    const out = new Float64Array(d.n).fill(NaN);
+    for (let i = 0; i < d.n; i++) { const j = d.first + i - src.first; if (j >= 0 && j < src.n) out[i] = src[field][j]; }
+    return out;
+  };
+  const eth = loadMinutes('ethusdt'), fut = loadMinutes('btcusdt_um');
+  const x = { ethClose: align(eth, 'close'), futClose: align(fut, 'close'), futVol: align(fut, 'volume'), futTb: align(fut, 'takerBuy') };
+  const dir = join(ROOT, 'data', 'btcusdt_metrics');
+  for (const name of ['oi', 'takerLS', 'accLS']) x[name] = new Float64Array(d.n).fill(NaN);
+  if (existsSync(join(dir, 'meta.json'))) {
+    const read = (f) => new Float64Array(new Uint8Array(readFileSync(join(dir, `${f}.bin`))).buffer);
+    const minute = read('minute'), cols = { oi: read('oi'), takerLS: read('takerLS'), accLS: read('accLS') };
+    let k = 0;
+    for (let i = 0; i < d.n; i++) {
+      const m = d.first + i - 5; // a 5-minute snapshot is only used once its period has passed
+      while (k + 1 < minute.length && minute[k + 1] <= m) k++;
+      if (minute[k] <= m && m - minute[k] <= 30) for (const name of Object.keys(cols)) x[name][i] = cols[name][k];
+    }
+  }
+  return x;
+}
+
+export function buildDataset(d, { lag = 0, extras = false } = {}) {
+  const ex = extras ? d.extras : null;
+  if (extras && !ex) throw new Error('call loadExtras(d) and set d.extras first');
   const { n, first, open: o, high: h, low: l, close: c, volume: v, takerBuy: tb, trades: tr } = d;
   const twap = new Float64Array(n);
   const P = { lr2: new Float64Array(n + 1), vol: new Float64Array(n + 1), tb: new Float64Array(n + 1), tr: new Float64Array(n + 1), c: new Float64Array(n + 1) };
@@ -35,7 +68,13 @@ export function buildDataset(d, { lag = 0 } = {}) {
     P.c[i + 1] = P.c[i] + c[i];
   }
   const sum = (A, a, b) => A[b + 1] - A[a]; // inclusive a..b
-  const names = featureNames(lag);
+  const names = featureNames(lag, extras);
+  let ethLr2 = null;
+  if (ex) {
+    ethLr2 = new Float64Array(n + 1);
+    for (let i = 0; i < n; i++) { const lr = i && ex.ethClose[i] > 0 && ex.ethClose[i - 1] > 0 ? Math.log(ex.ethClose[i] / ex.ethClose[i - 1]) : 0; ethLr2[i + 1] = ethLr2[i] + lr * lr; }
+  }
+  const fin = (v) => (Number.isFinite(v) ? v : 0);
   const k = names.length;
   const start = Math.ceil((first + 1500) / 15) * 15 - first; // leave a day of history
   const rows = Math.floor((n - 15 - start) / 15);
@@ -76,6 +115,26 @@ export function buildDataset(d, { lag = 0 } = {}) {
     if (lag > 0) {
       f[j++] = Math.log(c[e] / twap[t - 1]) / (sig * Math.sqrt(15 - lag)); // where price sits vs the price to beat
       f[j++] = Math.log(twap[e] / twap[t - 1]) / (sig * Math.sqrt(15 - lag));
+    }
+    if (ex) {
+      const ec = ex.ethClose, esig = Math.sqrt(sum(ethLr2, e - 59, e) / 60);
+      const er = (q) => (esig > 0 ? Math.log(ec[e] / ec[e - q]) / (esig * Math.sqrt(q)) : NaN);
+      f[j++] = fin(er(1)); f[j++] = fin(er(5)); f[j++] = fin(er(15));
+      f[j++] = fin(er(15) - Math.log(c[e] / c[e - 15]) / (sig * Math.sqrt(15)));
+      const basis = (i) => Math.log(ex.futClose[i] / c[i]) * 1e4; // futures premium, basis points
+      let bs = 0, bn = 0;
+      for (let i = e - 1439; i <= e; i += 15) { const b = basis(i); if (Number.isFinite(b)) { bs += b; bn++; } }
+      f[j++] = fin(basis(e) - (bn ? bs / bn : NaN));
+      f[j++] = fin(basis(e) - basis(e - 15));
+      for (const q of [5, 15]) {
+        let fv = 0, ft = 0;
+        for (let i = e - q + 1; i <= e; i++) { if (ex.futVol[i] > 0) { fv += ex.futVol[i]; ft += ex.futTb[i]; } }
+        f[j++] = fv > 0 ? (2 * ft) / fv - 1 : 0;
+      }
+      f[j++] = fin(Math.log(ex.oi[e] / ex.oi[e - 60]));
+      f[j++] = fin(Math.log(ex.oi[e] / ex.oi[e - 240]));
+      f[j++] = fin(Math.log(ex.takerLS[e]));
+      f[j++] = fin(Math.log(ex.accLS[e] / ex.accLS[e - 60]));
     }
     y[r] = twap[t + 14] >= twap[t - 1] ? 1 : 0;
     move[r] = Math.log(twap[t + 14] / twap[t - 1]) / s15;

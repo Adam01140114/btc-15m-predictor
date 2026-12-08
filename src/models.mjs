@@ -44,6 +44,99 @@ export function fitLogistic(ds, idx, { lambda = 1e-3, iters = 8 } = {}) {
   };
 }
 
+// Gradient-boosted decision trees for log loss (a small LightGBM-style learner): features are cut
+// into quantile bins, each tree is grown level by level from gradient/hessian histograms.
+export function fitGBM(ds, idx, { rounds = 200, depth = 3, lr = 0.05, lambda = 10, minHess = 40, bins = 32, subsample = 0.7, seed = 7 } = {}) {
+  const { X, y, k } = ds;
+  let rnd = seed;
+  const rand = () => ((rnd = (rnd * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+  // Quantile bin edges from a sample of training rows.
+  const edges = [];
+  for (let j = 0; j < k; j++) {
+    const sample = [];
+    for (let s = 0; s < Math.min(20000, idx.length); s++) sample.push(X[idx[Math.floor(rand() * idx.length)] * k + j]);
+    sample.sort((a, b) => a - b);
+    const e = [];
+    for (let b = 1; b < bins; b++) { const v = sample[Math.floor((b / bins) * sample.length)]; if (!e.length || v > e.at(-1)) e.push(v); }
+    edges.push(Float64Array.from(e));
+  }
+  const binOf = (j, v) => { const e = edges[j]; let lo = 0, hi = e.length; while (lo < hi) { const m = (lo + hi) >> 1; if (v <= e[m]) hi = m; else lo = m + 1; } return lo; };
+  const n = idx.length;
+  const B = new Uint8Array(n * k);
+  for (let r = 0; r < n; r++) for (let j = 0; j < k; j++) B[r * k + j] = binOf(j, X[idx[r] * k + j]);
+  const yy = Float64Array.from(idx, (i) => y[i]);
+  const mean = yy.reduce((a, b) => a + b, 0) / n;
+  const base = Math.log(mean / (1 - mean));
+  const F = new Float64Array(n).fill(base), g = new Float64Array(n), h = new Float64Array(n);
+  const trees = [];
+  for (let t = 0; t < rounds; t++) {
+    for (let r = 0; r < n; r++) { const p = sigmoid(F[r]); g[r] = p - yy[r]; h[r] = p * (1 - p); }
+    let rows = [];
+    for (let r = 0; r < n; r++) if (rand() < subsample) rows.push(r);
+    const nodes = [];
+    const grow = (rowsIn, level) => {
+      let G = 0, H = 0;
+      for (const r of rowsIn) { G += g[r]; H += h[r]; }
+      const id = nodes.length;
+      nodes.push({ leaf: true, value: (-G / (H + lambda)) * lr });
+      if (level >= depth || H < 2 * minHess) return id;
+      let best = null;
+      const nb = bins + 1;
+      const hg = new Float64Array(k * nb), hh = new Float64Array(k * nb);
+      for (const r of rowsIn) { const o = r * k; for (let j = 0; j < k; j++) { hg[j * nb + B[o + j]] += g[r]; hh[j * nb + B[o + j]] += h[r]; } }
+      const parent = (G * G) / (H + lambda);
+      for (let j = 0; j < k; j++) {
+        let gl = 0, hl = 0;
+        for (let b = 0; b < edges[j].length; b++) {
+          gl += hg[j * nb + b]; hl += hh[j * nb + b];
+          const gr = G - gl, hr = H - hl;
+          if (hl < minHess || hr < minHess) continue;
+          const gain = (gl * gl) / (hl + lambda) + (gr * gr) / (hr + lambda) - parent;
+          if (!best || gain > best.gain) best = { gain, j, b };
+        }
+      }
+      if (!best || best.gain <= 0) return id;
+      const L = [], R = [];
+      for (const r of rowsIn) (B[r * k + best.j] <= best.b ? L : R).push(r);
+      Object.assign(nodes[id], { leaf: false, feat: best.j, thr: edges[best.j][best.b], left: grow(L, level + 1), right: grow(R, level + 1) });
+      return id;
+    };
+    grow(rows, 0);
+    rows = null;
+    const tree = nodes;
+    trees.push(tree);
+    for (let r = 0; r < n; r++) F[r] += evalTree(tree, (j) => X[idx[r] * k + j]);
+  }
+  return {
+    trees,
+    predict(r) {
+      let z = base;
+      for (const tr of trees) z += evalTree(tr, (j) => X[r * k + j]);
+      return sigmoid(z);
+    },
+  };
+}
+function evalTree(nodes, x) {
+  let n = nodes[0];
+  while (!n.leaf) n = nodes[x(n.feat) <= n.thr ? n.left : n.right];
+  return n.value;
+}
+
+// Isotonic regression (pool adjacent violators): maps raw probabilities to calibrated ones.
+export function fitIsotonic(p, y) {
+  const order = [...p.keys()].sort((a, b) => p[a] - p[b]);
+  const blocks = [];
+  for (const i of order) {
+    blocks.push({ x: p[i], sum: y[i], n: 1 });
+    while (blocks.length > 1 && blocks.at(-2).sum / blocks.at(-2).n >= blocks.at(-1).sum / blocks.at(-1).n) {
+      const b = blocks.pop(), a = blocks.at(-1);
+      a.sum += b.sum; a.n += b.n; a.x = b.x;
+    }
+  }
+  const xs = blocks.map((b) => b.x), vs = blocks.map((b) => b.sum / b.n);
+  return (q) => { let lo = 0, hi = xs.length - 1; while (lo < hi) { const m = (lo + hi) >> 1; if (q <= xs[m]) hi = m; else lo = m + 1; } return vs[lo]; };
+}
+
 // Solve A x = b for symmetric positive-definite A (Cholesky).
 function solveSpd(A, b, m) {
   const L = new Float64Array(m * m);
