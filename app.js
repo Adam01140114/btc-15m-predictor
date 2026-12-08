@@ -10,7 +10,7 @@ const etTime = (minute) => et.format(new Date(minute * 60000));
 const cents = (p) => (p == null ? '—' : `${(p * 100).toFixed(1)}¢`);
 
 const settings = (() => {
-  try { return { feeRate: 0.05, margin: 0.02, ...JSON.parse(localStorage.getItem('btc15m') || '{}') }; } catch { return { feeRate: 0.05, margin: 0.02 }; }
+  try { return { feeRate: 0.11, margin: 0.02, ...JSON.parse(localStorage.getItem('btc15m') || '{}') }; } catch { return { feeRate: 0.11, margin: 0.02 }; }
 })();
 const save = () => { try { localStorage.setItem('btc15m', JSON.stringify(settings)); } catch { /* private mode */ } };
 
@@ -126,7 +126,7 @@ function render() {
     $('phase').textContent = 'Window just opened: the market usually catches up within ~15 seconds.';
   }
   current = { W, sideUp, prob, askUp: market.up, askDown: market.down };
-  if (market.feeRate != null && market.feeRate !== rate) $('mktSrc').textContent = `global market · live fee rate ${market.feeRate}`;
+  $('mktSrc').textContent = `global prices · your fee rate ${rate}`;
 
   // Early read for the next window: features as if it opened after the latest closed candle.
   const fe = windowFeatures(bars, bars.n, W + 15);
