@@ -1,30 +1,112 @@
 // Records the second-by-second data needed to test the strategy with realistic execution:
 // - Polymarket (global) order book for each 15-minute BTC window: best bid/ask and sizes for Up and
 //   Down from ~3 minutes before the window opens until it closes, plus every trade.
+// - Polymarket US order book for the same windows (public gateway, no account or API key): the top 5 levels of the
+//   Up book every 10 s, with each snapshot's age, plus official outcomes. The public gateway serves the book through
+//   Cloudflare's 30-second cache, so these are snapshots up to 30 s old, NOT a live book: a live US book needs the
+//   market-data WebSocket and an API key (see NEXT_STEPS.md). Polymarket US asks not to poll the book.
+// - BRTI, the US market's settlement price (already a 60-second average), once per second, with the time it was
+//   first seen; gaps are filled from the last hour.
 // - Binance BTCUSDT trades and best bid/ask, aggregated per second.
-// - The official outcome of each window once it settles.
-// Writes data/live/YYYY-MM-DD.jsonl (UTC day). Runs until stopped; safe to restart.
-// Usage: node src/record_live.mjs
-import { appendFileSync, mkdirSync } from 'node:fs';
+// - The official outcome of each window once it settles, on both venues.
+// Writes data/live/YYYY-MM-DD.jsonl (UTC day; LIVE_DIR overrides the folder). Finished days are gzipped to
+// .jsonl.gz (checked before the original is removed). data/live/status.json is rewritten every minute, and each
+// UTC day ends with a summary line per venue in the log and a {k:'day'} record. Runs until stopped; safe to restart.
+// Usage: node src/record_live.mjs        (on the Mac it runs as a launchd service: see README)
+//
+// Records (one JSON object per line, k = kind):
+//   bn   Binance second: s, o h l c, bv/sv (taker buy/sell BTC), n trades, bid/ask, bq/aq
+//   win  global window: w (unix start), up/down token ids, fee      pb  global top of book: w, t (ms), o (U/D), b bs a as
+//   pt   global trade: w, t, o, p, q, sd                             out global outcome: w, up
+//   uwin US window: w, slug, fee (Θ), tick, minQty
+//   ub   US book snapshot (written when it changes): w, t (local ms), age (s old, from the cache's Age header), snap
+//        (≈ when the snapshot was taken: t − age), rt (request round-trip ms), ts (exchange ms), st (state),
+//        b/a = [[price, shares]] top 5 bids/asks of Up (buying Down costs 1 − bid), v (shares traded), lp/lq (last trade)
+//   urt  US request latency for one window: w, n, p50, p95, max (ms), gaps (answers more than 2 polls apart)
+//   uout US outcome: w, up, open (priceToBeat), close (settlementPrice)
+//   bri  BRTI second: s, p, seen (local ms when first seen complete; null = filled in later)
+//   day  daily health summary (see summary())
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync, unlinkSync, statfsSync } from 'node:fs';
 import { join } from 'node:path';
+import { gzipSync, gunzipSync } from 'node:zlib';
 import { ROOT } from './data.mjs';
+import { eventsUrl, bookUrl, settlementUrl, brtiUrl, parseWindows, parseBook, bookKey, parseSettlement, completeBrtiSeconds, latencyStats } from './us_market.mjs';
 
-const DIR = join(ROOT, 'data', 'live');
+const DIR = process.env.LIVE_DIR || join(ROOT, 'data', 'live');
 mkdirSync(DIR, { recursive: true });
 const GAMMA = 'https://gamma-api.polymarket.com/events?slug=btc-updown-15m-';
 const PM_WS = 'wss://ws-subscriptions-clob.polymarket.com/ws/market';
 const BN_WS = 'wss://data-stream.binance.vision/stream?streams=btcusdt@aggTrade/btcusdt@bookTicker';
-const PRE_OPEN_SEC = 180, SAMPLE_MS = 250;
+const PRE_OPEN_SEC = 180, SAMPLE_MS = 250, US_POLL_MS = 10000, BRTI_POLL_MS = 1000;
+const STARTED = Date.now();
 
-const write = (rec) => appendFileSync(join(DIR, `${new Date().toISOString().slice(0, 10)}.jsonl`), JSON.stringify(rec) + '\n');
+const today = () => new Date().toISOString().slice(0, 10);
+const last = {}; // kind → ms of the last record written (for the status file)
+const write = (rec) => { appendFileSync(join(DIR, `${today()}.jsonl`), JSON.stringify(rec) + '\n'); last[rec.k] = Date.now(); };
 const log = (msg) => console.log(`${new Date().toISOString()} ${msg}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function getJson(url) {
-  for (let i = 1; i <= 4; i++) {
-    try { const r = await fetch(url, { signal: AbortSignal.timeout(15000) }); if (r.ok) return await r.json(); } catch { /* retry */ }
-    await sleep(1000 * i);
+async function getJson(url, tries = 4) {
+  for (let i = 1; i <= tries; i++) {
+    try { const r = await fetch(url, { signal: AbortSignal.timeout(15000) }); if (r.ok) return await r.json(); if (r.status === 404) return null; } catch { /* retry */ }
+    if (i < tries) await sleep(1000 * i);
   }
   return null;
+}
+process.on('unhandledRejection', (e) => log(`unexpected error (recording continues): ${e && e.stack || e}`));
+
+// ---------- health: counts per UTC day, a summary per venue at the end of each day ----------
+let H;
+function resetHealth() {
+  H = { day: today(), since: Math.max(Date.parse(today() + 'T00:00:00Z'), STARTED), bn: 0, bnDrops: 0, bri: 0, briLate: 0,
+    pmWins: 0, pmOut: 0, pmDrops: 0, usWins: 0, usOut: 0, usPolls: 0, usErrors: 0, usRateLimited: 0, usGaps: 0, rts: [] };
+}
+resetHealth();
+function summary(h, until) {
+  const secs = Math.max(1, Math.round((until - h.since) / 1000)), pct = (n) => +(100 * Math.max(0, 1 - n / secs)).toFixed(2);
+  const rt = latencyStats(h.rts);
+  return {
+    k: 'day', d: h.day, hours: +(secs / 3600).toFixed(2),
+    binance: { seconds: h.bn, missingPct: pct(h.bn), disconnects: h.bnDrops },
+    brti: { seconds: h.bri, missingPct: pct(h.bri), filledLater: h.briLate },
+    global: { windows: h.pmWins, outcomes: h.pmOut, disconnects: h.pmDrops },
+    us: { windows: h.usWins, outcomes: h.usOut, bookPolls: h.usPolls, errors: h.usErrors, rateLimited: h.usRateLimited, gaps: h.usGaps, rtP50: rt.p50, rtP95: rt.p95 },
+  };
+}
+const sayDay = (s) => `day ${s.d} (${s.hours} h): binance ${s.binance.seconds} s (${s.binance.missingPct}% missing, ${s.binance.disconnects} disconnects) | ` +
+  `BRTI ${s.brti.seconds} s (${s.brti.missingPct}% missing) | global ${s.global.windows} windows, ${s.global.outcomes} outcomes | ` +
+  `US ${s.us.windows} windows, ${s.us.outcomes} outcomes, ${s.us.gaps} book gaps, ${s.us.errors} errors, round-trip p50 ${s.us.rtP50} ms p95 ${s.us.rtP95} ms`;
+
+// Finished days → .jsonl.gz, only after checking the compressed copy reads back identical.
+function gzipFinishedDays() {
+  for (const f of readdirSync(DIR)) {
+    if (!/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f) || f.startsWith(today())) continue;
+    const src = join(DIR, f), raw = readFileSync(src), gz = gzipSync(raw, { level: 9 });
+    if (!gunzipSync(gz).equals(raw)) { log(`gzip check failed for ${f}; left uncompressed`); continue; }
+    writeFileSync(src + '.gz.tmp', gz); renameSync(src + '.gz.tmp', src + '.gz'); unlinkSync(src);
+    log(`compressed ${f}: ${(raw.length / 1e6).toFixed(1)} MB → ${(gz.length / 1e6).toFixed(1)} MB`);
+  }
+}
+function rollover() {
+  if (today() === H.day) return;
+  const s = summary(H, Date.parse(today() + 'T00:00:00Z'));
+  write(s); log(sayDay(s));
+  resetHealth();
+  try { gzipFinishedDays(); } catch (e) { log(`gzip failed: ${e.message}`); }
+}
+// data/live/status.json: what was recorded today and when each source last wrote, with plain warnings.
+const watching = new Set(); // US windows being polled now
+function status() {
+  const now = Date.now(), ago = (k) => (last[k] ? Math.round((now - last[k]) / 1000) : null), warnings = [];
+  if (now - STARTED > 120000) {
+    if (!(ago('bn') <= 120)) warnings.push('no Binance data for over 2 minutes');
+    if (!(ago('bri') <= 120)) warnings.push('no BRTI prices for over 2 minutes');
+    if (watching.size && !(ago('ub') <= 120)) warnings.push('a US window is open but no US book for over 2 minutes');
+  }
+  // This Mac's disk filled up once (Nov 2026): say so well before the recording could add to that.
+  try { const fs = statfsSync(DIR), free = fs.bavail * fs.bsize; if (free < 2e9) { warnings.push(`only ${(free / 1e9).toFixed(1)} GB free on the disk`); log(`low disk space: ${(free / 1e9).toFixed(1)} GB free`); } } catch { /* no statfs */ }
+  const st = { updated: new Date(now).toISOString(), runningSince: new Date(STARTED).toISOString(), secondsSinceLast: Object.fromEntries(Object.keys(last).sort().map((k) => [k, ago(k)])),
+    today: summary(H, now), warnings };
+  writeFileSync(join(DIR, 'status.json.tmp'), JSON.stringify(st, null, 2)); renameSync(join(DIR, 'status.json.tmp'), join(DIR, 'status.json'));
 }
 
 // ---------- Binance: per-second bars of trades + last best bid/ask ----------
@@ -34,7 +116,7 @@ let sec = null;
 function flushSecond() {
   if (!sec || sec.done || sec.s >= Math.floor(Date.now() / 1000)) return;
   sec.done = true;
-  if (sec.n || sec.bid) write({ k: 'bn', s: sec.s, o: sec.o, h: sec.n ? sec.h : null, l: sec.n ? sec.l : null, c: sec.c, bv: +sec.bv.toFixed(5), sv: +sec.sv.toFixed(5), n: sec.n, bid: sec.bid, ask: sec.ask, bq: sec.bq, aq: sec.aq });
+  if (sec.n || sec.bid) { write({ k: 'bn', s: sec.s, o: sec.o, h: sec.n ? sec.h : null, l: sec.n ? sec.l : null, c: sec.c, bv: +sec.bv.toFixed(5), sv: +sec.sv.toFixed(5), n: sec.n, bid: sec.bid, ask: sec.ask, bq: sec.bq, aq: sec.aq }); H.bn++; }
 }
 function binance() {
   const ws = new WebSocket(BN_WS);
@@ -52,15 +134,15 @@ function binance() {
       sec.bid = +data.b; sec.ask = +data.a; sec.bq = +data.B; sec.aq = +data.A;
     }
   };
-  ws.onclose = () => { log('binance disconnected; reconnecting'); setTimeout(binance, 2000); };
+  ws.onclose = () => { H.bnDrops++; log('binance disconnected; reconnecting'); setTimeout(binance, 2000); };
   ws.onerror = () => {};
 }
 
-// ---------- Polymarket: one connection per window ----------
+// ---------- Polymarket (global): one connection per window ----------
 function watchWindow(w, tokens) {
   const books = { [tokens.up]: { bids: new Map(), asks: new Map() }, [tokens.down]: { bids: new Map(), asks: new Map() } };
   const side = { [tokens.up]: 'U', [tokens.down]: 'D' };
-  const last = {};
+  const lastTop = {};
   const top = (b) => {
     let bb = 0, bs = 0, ba = 1, as = 0;
     for (const [p, s] of b.bids) if (s > 0 && p > bb) { bb = p; bs = s; }
@@ -93,15 +175,19 @@ function watchWindow(w, tokens) {
     for (const asset of [tokens.up, tokens.down]) {
       const tb = top(books[asset]);
       const key = tb.join(',');
-      if (last[asset] !== key) { last[asset] = key; write({ k: 'pb', w, t: Date.now(), o: side[asset], b: tb[0], bs: tb[1], a: tb[2], as: tb[3] }); }
+      if (lastTop[asset] !== key) { lastTop[asset] = key; write({ k: 'pb', w, t: Date.now(), o: side[asset], b: tb[0], bs: tb[1], a: tb[2], as: tb[3] }); }
     }
   }, SAMPLE_MS);
   const endAt = (w + 900 + 30) * 1000;
-  setTimeout(() => { clearInterval(timer); ws.close(); settle(w); }, endAt - Date.now());
-  ws.onclose = () => { if (Date.now() < endAt - 1000) { log(`polymarket ${w} dropped; reconnecting`); clearInterval(timer); watchWindow(w, tokens); } };
+  setTimeout(() => { clearInterval(timer); ws.close(); settleOnce(w); }, endAt - Date.now());
+  ws.onclose = () => { if (Date.now() < endAt - 1000) { H.pmDrops++; log(`polymarket ${w} dropped; reconnecting`); clearInterval(timer); watchWindow(w, tokens); } };
   ws.onerror = () => {};
 }
 
+// One settlement check per window: a connection that drops near the end reconnects (a new watchWindow), and until
+// Dec 8, 2026 that scheduled a second check, so the outcome was written twice.
+const settling = new Set();
+function settleOnce(w) { if (settling.has(w)) return; settling.add(w); settle(w); }
 async function settle(w) {
   for (let i = 0; i < 60; i++) { // up to an hour: Polymarket can take a while to mark a window settled
     await sleep(60000);
@@ -109,6 +195,7 @@ async function settle(w) {
     if (m?.closed) {
       const outcomes = JSON.parse(m.outcomes), prices = JSON.parse(m.outcomePrices).map(Number);
       write({ k: 'out', w, up: outcomes[prices.indexOf(1)] === 'Up' });
+      H.pmOut++;
       return;
     }
   }
@@ -124,13 +211,105 @@ async function scheduler() {
     if (!m) continue;
     const outcomes = JSON.parse(m.outcomes), tok = JSON.parse(m.clobTokenIds);
     started.add(w);
+    H.pmWins++;
     write({ k: 'win', w, up: tok[outcomes.indexOf('Up')], down: tok[outcomes.indexOf('Down')], fee: m.feeSchedule?.rate ?? null });
     watchWindow(w, { up: tok[outcomes.indexOf('Up')], down: tok[outcomes.indexOf('Down')] });
   }
 }
 
+// ---------- Polymarket US: the public gateway's book for each window, every 10 s ----------
+// The gateway answers the book (and the window list) from Cloudflare's cache, up to 30 s old (Cache-Control:
+// max-age=30): polling faster only repeats the same copy and runs into 429s (Dec 8, 2026: 2,015 of ~2,400 polls at
+// 2/s). Each snapshot keeps its age. After a 429 the poll waits 2, 4, … up to 60 s, as Polymarket US asks.
+const usStarted = new Set();
+async function usScheduler() {
+  const now = Date.now() / 1000;
+  const list = await getJson(eventsUrl(now - 960, now + PRE_OPEN_SEC), 2);
+  if (!list) { H.usErrors++; return; }
+  for (const m of parseWindows(list)) {
+    if (usStarted.has(m.w) || m.w - now > PRE_OPEN_SEC || now > m.end) continue;
+    usStarted.add(m.w);
+    H.usWins++;
+    write({ k: 'uwin', w: m.w, slug: m.slug, fee: m.fee, tick: m.tick, minQty: m.minQty });
+    watchUsWindow(m.w, m.end, m.slug);
+  }
+}
+function watchUsWindow(w, end, slug) {
+  let lastKey = '', busy = false, lastAnswer = 0, gaps = 0, pauseUntil = 0, backoff = 1000;
+  const rts = [];
+  watching.add(w);
+  log(`polymarket US ${w} watching ${slug}`);
+  const timer = setInterval(async () => {
+    if (busy || Date.now() < pauseUntil) return; // one request at a time per window; none while backing off
+    busy = true;
+    const t0 = Date.now();
+    try {
+      const r = await fetch(bookUrl(slug), { signal: AbortSignal.timeout(5000) });
+      const t = Date.now();
+      if (r.status === 429) { H.usRateLimited++; backoff = Math.min(60000, backoff * 2); pauseUntil = t + backoff; return; }
+      backoff = 1000;
+      if (!r.ok) { H.usErrors++; return; }
+      const bk = parseBook(await r.json());
+      const age = Math.max(0, +(r.headers.get('age') || 0)); // seconds the cached copy had already been kept
+      H.usPolls++; rts.push(t - t0); H.rts.push(t - t0);
+      if (lastAnswer && t - lastAnswer > 2 * US_POLL_MS) { gaps++; H.usGaps++; }
+      lastAnswer = t;
+      if (!bk) return; // trading hasn't opened yet (about 90 s before the start)
+      const key = bookKey(bk);
+      if (key !== lastKey) { lastKey = key; write({ k: 'ub', w, t, age, snap: t - age * 1000, rt: t - t0, ...bk }); }
+    } catch { H.usErrors++; } finally { busy = false; }
+  }, US_POLL_MS);
+  setTimeout(() => {
+    clearInterval(timer);
+    watching.delete(w);
+    write({ k: 'urt', w, ...latencyStats(rts), gaps });
+    usSettle(w, slug);
+  }, (end + 5) * 1000 - Date.now());
+}
+async function usSettle(w, slug) {
+  for (let i = 0; i < 60; i++) { // up to an hour
+    await sleep(60000);
+    const up = parseSettlement(await getJson(settlementUrl(slug), 1));
+    if (up === null) continue;
+    const m = parseWindows(await getJson(eventsUrl(w, w), 2)).find((x) => x.slug === slug);
+    write({ k: 'uout', w, up, open: m?.open ?? null, close: m?.close ?? null });
+    H.usOut++;
+    return;
+  }
+  log(`polymarket US ${w}: no settlement after an hour`);
+}
+
+// ---------- BRTI (the US settlement price, already a 60 s average), once per second ----------
+// Each second is written once complete (a later second exists), with the local time it was first seen; seconds
+// caught up after a gap (or on start, up to an hour back) get seen: null.
+// This endpoint isn't cached (each second shows up ~1.6 s after it ends). After a failed answer (a 429, say) the
+// next try waits 2, 4, … up to 30 s; the seconds missed meanwhile are filled in by the next answer.
+let briLast = 0, briPauseUntil = 0, briBackoff = 1000; // last second written; backing off after failures
+async function brti() {
+  if (Date.now() < briPauseUntil) return;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const from = briLast ? Math.max(briLast + 1, nowSec - 3600) : nowSec - 3600;
+  const json = await getJson(brtiUrl(Math.min(from, nowSec - 20)), 1);
+  if (!json) { briBackoff = Math.min(30000, briBackoff * 2); briPauseUntil = Date.now() + briBackoff; return; }
+  briBackoff = 1000;
+  const seen = Date.now();
+  for (const [s, p] of completeBrtiSeconds(json, briLast)) {
+    const fresh = seen - (s + 1) * 1000 < 10000;
+    write({ k: 'bri', s, p, seen: fresh ? seen : null });
+    H.bri++; if (!fresh) H.briLate++;
+    briLast = s;
+  }
+}
+const every = (ms, fn) => { let busy = false; setInterval(async () => { if (busy) return; busy = true; try { await fn(); } catch (e) { log(`${fn.name} failed: ${e.message}`); } finally { busy = false; } }, ms); };
+
+try { gzipFinishedDays(); } catch (e) { log(`gzip failed: ${e.message}`); }
 binance();
 setInterval(flushSecond, 200);
 await scheduler();
 setInterval(scheduler, 10000);
+await usScheduler();
+every(10000, usScheduler);
+every(BRTI_POLL_MS, brti);
+setInterval(() => { rollover(); status(); }, 60000);
+setTimeout(status, 15000);
 log(`recording to ${DIR}`);

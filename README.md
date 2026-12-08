@@ -61,13 +61,37 @@ Ideas tested from a full quant-system plan, all against real Polymarket prices r
 ### Record second-by-second data (run it for 2–4 weeks)
 
 ```bash
-node src/record_live.mjs        # Polymarket order book (4×/s) + Binance trades (per second) + outcomes → data/live/
+node src/record_live.mjs        # both Polymarket books + BRTI + Binance (per second) + outcomes → data/live/
+node src/check_recording.mjs    # how the recording is going, against Phase 1's "done when"
 node src/replay_live.mjs 0.05 0.02 10   # fee rate, required edge, shares: profit if you decide 10/5/2 s before the open or 0.25–30 s after
+node src/test_recorder.mjs      # tests (live, read-only; add --offline to skip the network parts)
 ```
 
-The replay rebuilds the forming minute from the recorded seconds, so pre-open decisions see exactly what a bot would have seen. It buys only if enough shares were offered at that moment. Expect about 96 windows a day; you need roughly 1,000+ windows (10+ days) before results mean anything. Run it on an always-on machine (e.g. a Mac: `nohup node src/record_live.mjs > recorder.log 2>&1 &`).
+What the recorder writes, one JSON line per record, into `data/live/YYYY-MM-DD.jsonl` (UTC day):
 
-If an edge shows up at sub-second speed, it could only be captured by an automated bot using the Polymarket US API, not by hand. App taker fees are 4–5× higher than API fees after the current rebate. The recorder currently captures the global order book, because Polymarket US market data requires your API key.
+| Source | Records |
+|---|---|
+| **Polymarket global** (WebSocket) | `win` window and token ids; `pb` top of book for Up and Down (sampled 4×/s, written when it changes); `pt` each trade; `out` official outcome |
+| **Polymarket US** (public gateway `gateway.polymarket.us`, no account or API key) | `uwin` window (slug from the series list, fee Θ, tick); `ub` top 5 levels of the Up book every 10 s from 3 min before the open to the close, written when it changes, with its `age` (**the gateway serves the book from a 30-second cache, so these are snapshots up to 30 s old, not a live book**; see below), the exchange's clock (`ts`), shares traded and the last trade; `urt` request times per window; `uout` official outcome with the published open and close |
+| **BRTI** (the US settlement price, gateway `asset-prices`) | `bri` one value per second with the time it was first seen; seconds missed while the recorder was down are filled in from the last hour (`seen: null`) |
+| **Binance** (WebSocket) | `bn` per-second bar: trades, taker buy/sell volume, best bid/ask |
+| **Health** | `day` summary per venue at the end of each UTC day (also in the log); `data/live/status.json`, rewritten every minute with counts and warnings (no data for 2 min, low disk) |
+
+Finished days are gzipped to `.jsonl.gz` (the copy is checked before the original is removed); the replay and the check read both. The recorder is safe to stop and restart.
+
+**On the Mac it runs all the time** as a launchd service, `com.btc15m.recorder` (`~/Library/LaunchAgents/com.btc15m.recorder.plist`; starts at login, restarts if it stops). Log: `~/Library/Logs/btc-15m/recorder.log`.
+
+```bash
+node src/check_recording.mjs                                     # daily check
+tail -20 ~/Library/Logs/btc-15m/recorder.log                     # recent log
+launchctl kickstart -k gui/$(id -u)/com.btc15m.recorder          # restart (after changing record_live.mjs)
+launchctl bootout gui/$(id -u)/com.btc15m.recorder               # stop it
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.btc15m.recorder.plist   # start it again
+```
+
+The replay rebuilds the forming minute from the recorded seconds, so pre-open decisions see exactly what a bot would have seen. It buys only if enough shares were offered at that moment. Expect about 96 windows a day; you need roughly 1,000+ windows (10+ days) before results mean anything. The replay uses the global book, which is the live one (the US book is only 30-second snapshots; see [NEXT_STEPS.md](NEXT_STEPS.md), step 1b).
+
+If an edge shows up at sub-second speed, it could only be captured by an automated bot using the Polymarket US API, not by hand. App taker fees are 4–5× higher than API fees after the current rebate.
 
 ## The web app (`web/`)
 
@@ -121,4 +145,6 @@ Global Polymarket (checked Nov 25, 2026):
 Polymarket US (from docs.polymarket.us, checked Dec 7, 2026):
 - **Settlement:** CF Benchmarks BRTI. The open and close are each the average of 60 per-second prices in the minute before the boundary; Up pays if close ≥ open. Trading opens about 90 s before each window.
 - **Taker fee:** Θ × shares × p × (1 − p). For app/web trades, Θ = 0.11 below $10K 30-day volume (2.75¢ per share at 50¢), falling to 0.0695 at $250K+. For API trades, Θ = 0.0695 with a 70% rebate through Dec 31, 2026 (≈0.5¢ per share at 50¢). Fees round to the nearest cent per trade.
-- **Market data:** the REST and WebSocket endpoints at api.polymarket.us need API-key signing.
+- **Market data:** the REST and WebSocket endpoints at api.polymarket.us need API-key signing, but the public gateway (`https://gateway.polymarket.us/v1`) needs none: `events?seriesId=375` (the BTC 15-minute windows; identify one by `assetPriceTerms.windowStart`, the slug is `cpc-btc-updown-15m-YYYY-MM-DD-HHMMz`), `markets/{slug}/book` (the Up book: buying Up pays the offer, buying Down costs 1 − bid; empty until trading opens ~90 s before the start), `markets/{slug}/settlement` (1 = Up, 0 = Down) and `asset-prices/history?assets=crypto:btc` (BRTI). Rate limit 25 requests a second.
+- **The gateway's book, BBO and window list are cached by Cloudflare for up to 30 s** (`Cache-Control: public, max-age=30`, `cf-cache-status: HIT`; checked Dec 8, 2026). Polling them faster only repeats the same copy, and at 2/s most requests got `429 Too Many Requests`. Polymarket US's docs ask not to poll `/book` or `/bbo` and to use the market-data WebSocket (`/v1/ws/markets`, `SUBSCRIPTION_TYPE_MARKET_DATA`), which needs an API key. So **a live US book needs an API key**; on Dec 8, 2026 the owner chose not to set one up, so the recorder keeps 10-second snapshots with their age, and the speed analysis runs on the global book. The BRTI endpoint is not cached: each second is visible about 1.6 s after it ends (median; 90% within 2.3 s).
+- **The gateway's BTC price is already the 60-second average** (each 1-second candle has `tickCount: 60`): its value at second T−1 is exactly the published price to beat of the window starting at T, and at T+899 its settlement price (34 of 34 checked on Dec 8, 2026, and re-checked by `test_recorder.mjs`). Each window's close is the next window's open. History goes back at least a week at 1-second resolution, up to 3,600 seconds per request.

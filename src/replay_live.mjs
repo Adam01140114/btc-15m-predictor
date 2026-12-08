@@ -3,30 +3,27 @@
 // LATENCY seconds later, buying whichever side has the better expected value at the ask actually on
 // the book at that moment (only if enough shares were offered). Reports profit by latency.
 // Usage: node src/replay_live.mjs [feeRate=0.05] [margin=0.02] [shares=10]
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ROOT } from './data.mjs';
+import { readLiveRecords } from './live_files.mjs';
 import { windowFeatures, predictUp, takerFee } from '../web/core.js';
 
 const RATE = Number(process.argv[2] ?? 0.05), MARGIN = Number(process.argv[3] ?? 0.02), SHARES = Number(process.argv[4] ?? 10);
 const LATENCIES = [0.25, 0.5, 1, 2, 3, 5, 10, 20, 30];
 const model = JSON.parse(readFileSync(join(ROOT, 'web', 'model.json'), 'utf8'));
-const dir = join(ROOT, 'data', 'live');
 
 const wins = new Map(); // w → { book: [[t, side, bid, ask, bidSize, askSize]], up }
 const secs = new Map(); // unix second → Binance per-second bar
-for (const f of readdirSync(dir).filter((x) => x.endsWith('.jsonl')).sort()) {
-  for (const line of readFileSync(join(dir, f), 'utf8').split('\n')) {
-    if (!line) continue;
-    const r = JSON.parse(line);
-    if (r.k === 'bn') { secs.set(r.s, r); continue; }
-    if (r.k !== 'pb' && r.k !== 'out' && r.k !== 'win') continue;
-    if (!wins.has(r.w)) wins.set(r.w, { book: [], up: null });
-    const w = wins.get(r.w);
-    if (r.k === 'pb') w.book.push([r.t, r.o, r.b, r.a, r.bs, r.as]);
-    if (r.k === 'out') w.up = r.up;
-  }
-}
+// Day files, plain or gzipped (the recorder compresses finished days). US records (ub, uout, bri…) are not used yet.
+readLiveRecords((r) => {
+  if (r.k === 'bn') { secs.set(r.s, r); return; }
+  if (r.k !== 'pb' && r.k !== 'out' && r.k !== 'win') return;
+  if (!wins.has(r.w)) wins.set(r.w, { book: [], up: null });
+  const w = wins.get(r.w);
+  if (r.k === 'pb') w.book.push([r.t, r.o, r.b, r.a, r.bs, r.as]);
+  if (r.k === 'out') w.up = r.up;
+});
 // Fill in outcomes the recorder didn't catch (it gives up after an hour, or was stopped).
 for (const [w, rec] of wins) {
   if (rec.up !== null || w + 900 > Date.now() / 1000 - 120) continue;

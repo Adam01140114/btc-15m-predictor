@@ -31,26 +31,57 @@ Last updated: Dec 8, 2026.
 
 **Goal:** about 1,000–2,500 fully recorded windows (96 per day) of both order books plus Binance seconds.
 
-1. **Add the Polymarket US order book to the recorder.** This was started and then paused. What's known:
-   - List the series' upcoming events: `GET /v1/events?seriesId=375&active=true&startTimeMin=<ISO>&startTimeMax=<ISO>` (params per the SDK's `EventsListParams`). Each event's `markets[]` has a `slug`. **Don't parse or guess slugs.** A guessed `btc-updown-15m-YYYY-MM-DD-HHMMz` returned 404; the docs' example symbol is `cpc-btc-updown-15m-…`. Identify the window by `assetPriceTerms.windowStart` / `windowEnd`.
-   - Poll `GET https://gateway.polymarket.us/v1/markets/{slug}/bbo` about 2× per second for the current and next window. The rate limit is 25 requests per second, shared. Record `bestBid`, `bestAsk`, `bidShares`, `askShares`, `currentPx`, `state` and the local receive time. Use `/book` instead if depth beyond the top level matters.
-   - The US market is one long/short book. Buying **Up** pays the ask; buying **Down** sells the long side, so its cost is about 1 − best bid. Confirm the exact mapping against `marketSides` before relying on it.
-   - Record `priceToBeat` (published a few seconds after the open) and the settlement from `GET /v1/markets/{slug}/settlement` or `assetPriceTerms.settlementPrice`.
-   - The US WebSocket (`wss://api.polymarket.us/v1/ws/markets`) needs API-key signing. Polling the public gateway avoids handling keys at all.
-2. **Move the recorder to the always-on Mac:** `nohup node src/record_live.mjs > recorder.log 2>&1 &` inside the repo. Check it daily: the log, file growth, and `out` records appearing.
-3. **Add health checks to the recorder:**
-   - a daily summary line per venue (windows recorded, seconds missing, book gaps)
-   - one reconnect log line per disconnect
-   - gzip of finished days
+**Status (Dec 8, 2026): the recorder is running on the Mac** (launchd service `com.btc15m.recorder`, since Dec 8
+07:32 UTC) and records the global book live, BRTI per second (live), Binance per second, and both venues' outcomes.
+**No live US book, by decision (Dec 8, 2026, step 1b):** the public gateway serves it from a 30-second cache, and
+the live feed would need a Polymarket US API key, which you chose not to set up. Check the recording
+daily with `node src/check_recording.mjs`. Details are in the README ("Record second-by-second data").
 
-   A week of uncompressed data is about 50–100 MB.
-4. **Also record the BRTI-relevant reference,** if a free source exists. Otherwise record Coinbase/Kraken per-second prices to approximate BRTI, since US settlement isn't Binance-based. Binance matched the global market's official result 97% of the time; measure the same agreement for US outcomes.
+1. ✅ **Add the Polymarket US order book to the recorder** (`src/us_market.mjs`, used by `src/record_live.mjs`).
+   What was found and built:
+   - Windows come from `GET /v1/events?seriesId=375&startTimeMin=…&startTimeMax=…`, identified by
+     `assetPriceTerms.windowStart` (slugs are `cpc-btc-updown-15m-YYYY-MM-DD-HHMMz`, never guessed). A window's
+     market is `CLOSED` until trading opens about 90 s before the start, then `OPEN`, then `RESOLVED`.
+   - The recorder reads `GET /v1/markets/{slug}/book` (not `/bbo`: its `bidShares`/`askShares` don't match the share
+     counts on the book) from 3 min before the open to the close, and writes the top 5 levels each side whenever they
+     change (`ub`), with the exchange's `transactTime`, shares traded and the last trade.
+   - **But the public gateway caches the book (and `/bbo` and `/events`) for 30 s at Cloudflare.** Polled 2× per
+     second it returned the same copy for 30–40 s at a time and answered `429 Too Many Requests` to 2,015 of ~2,400
+     requests. Polymarket US's docs say not to poll `/book`/`/bbo` and to use the market-data WebSocket instead. The
+     recorder now reads the book every 10 s and stores each snapshot's `age` (from the cache's `Age` header), backing
+     off after a 429. These snapshots are fine for coarse checks (spread, depth, where the price sat) but **not** for
+     the seconds-around-the-open question.
+   - Mapping confirmed: the book is the Up ("Yes", `long: true`) side. Buying Up pays the best offer; buying Down
+     costs 1 − best bid (the BBO's `shortQuote`).
+   - Outcomes: `GET /v1/markets/{slug}/settlement` gives `1` (Up) or `0` (Down), "not found" until resolved; the
+     recorder also stores the published open (`priceToBeat`) and close (`settlementPrice`) (`uout`).
+1b. ⛔ **A live US book: skipped (your decision, Dec 8, 2026).** The only real-time source is the market-data
+   WebSocket `wss://api.polymarket.us/v1/ws/markets` (`SUBSCRIPTION_TYPE_MARKET_DATA`), which needs a Polymarket US
+   API key, and you chose not to set one up. So Phase 2 answers its questions on the **global** book (live), with BRTI
+   timing; the US side has outcomes, BRTI and 10-second snapshots only. To revisit later: create a key with
+   market-data access only (no trading, no withdrawals), put it in a git-ignored `.env` on the Mac yourself (never in
+   chat), and add a WebSocket feed next to the global one.
+2. ✅ **The recorder runs on the always-on Mac** as a launchd service (starts at login, restarts if it stops), instead
+   of `nohup`. Log: `~/Library/Logs/btc-15m/recorder.log`.
+3. ✅ **Health checks:** a `day` summary per venue at the end of each UTC day (windows, outcomes, missing seconds, US
+   book gaps and errors, request round-trip p50/p95), one log line per disconnect, finished days gzipped (checked
+   before the original is removed), and `data/live/status.json` every minute with warnings (a source silent for
+   2 minutes, under 2 GB free on the disk). `src/check_recording.mjs` reads it all.
+4. ✅ **BRTI itself is recorded, not approximated.** The public gateway's `GET /v1/asset-prices/history?assets=crypto:btc`
+   at 1-second buckets is the US settlement price, already averaged over 60 s: its value at second T−1 equals the
+   published price to beat of the window starting at T, and at T+899 the settlement price (34 of 34 checked). It's
+   recorded once per second with the time each second was first seen (`bri`), and gaps are filled from the last hour.
+   `check_recording.mjs` measures how often a Binance-based result matches each venue's official result.
+
+**What this means for Phase 2:** 10 seconds before a window opens, the BRTI series already holds 50 of the 60 seconds
+that fix the price to beat, and the recorder keeps when each second was first visible. So the replay can test
+"decide at −10/−5/−2 s" against the US book with what a bot really could have known.
 
 **Done when:** at least 10 days of continuous recording, at least 1,000 settled windows on each venue, and under 1% missing seconds.
 
 ## Phase 2: Analyze speed and venue differences (1–2 days of work)
 
-Run `node src/replay_live.mjs`, extended to take a `--venue global|us` flag, and answer these questions in order:
+Run `node src/replay_live.mjs` on the **global** book (live). With no live US book (step 1b), the US side can't be tested for speed; question 2's global-vs-US comparison and the US parts of questions 3–5 are out unless step 1b is revisited. Answer these questions in order:
 
 1. **Does a pre-open decision (−10 s, −5 s, −2 s) beat the asks actually on the book?** Report win rate, profit per share, a day-block bootstrap 95% range, and the share of bets skipped for thin liquidity.
 2. **How fast does each book reprice after the open?** For each window, record the seconds until the Up price moves halfway toward the model's at-open probability. Compare global vs US. If the US book is consistently slower, that is the edge to target.
@@ -115,7 +146,7 @@ An automated bot is the only way to act within seconds. A person in the app is t
 
 | Week | Work |
 |---|---|
-| 0 | Finish the US recorder (about half a day), move it to the Mac, add health checks |
+| 0 | ✅ Done Dec 8, 2026: recorder with BRTI, US outcomes, health checks; running on the Mac. A live US book waits on an API key (step 1b) |
 | 1–3 | Recording runs; weekly sanity checks |
 | 3–4 | Phase 2 analysis and the go/no-go decision |
 | 4–9 | Phase 3 paper bot (only if Phase 2 passes) |
