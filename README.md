@@ -2,7 +2,7 @@
 
 Predicts whether Bitcoin will be up or down at the end of each 15-minute Polymarket "Bitcoin Up or Down" window, and checks whether betting on that prediction beats the price Polymarket charges.
 
-**Live app:** https://adam01140114.github.io/btc-15m-predictor/
+**Live app:** https://adam01140114.github.io/btc-15m-predictor/ · **Plan:** [NEXT_STEPS.md](NEXT_STEPS.md)
 
 ## Bottom line
 
