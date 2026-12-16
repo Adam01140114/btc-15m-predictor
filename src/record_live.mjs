@@ -28,6 +28,7 @@
 //   day  daily health summary (see summary())
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync, unlinkSync, statfsSync } from 'node:fs';
 import { join } from 'node:path';
+import { execFile } from 'node:child_process';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { ROOT } from './data.mjs';
 import { eventsUrl, bookUrl, settlementUrl, brtiUrl, parseWindows, parseBook, bookKey, parseSettlement, completeBrtiSeconds, latencyStats } from './us_market.mjs';
@@ -118,10 +119,13 @@ function flushSecond() {
   sec.done = true;
   if (sec.n || sec.bid) { write({ k: 'bn', s: sec.s, o: sec.o, h: sec.n ? sec.h : null, l: sec.n ? sec.l : null, c: sec.c, bv: +sec.bv.toFixed(5), sv: +sec.sv.toFixed(5), n: sec.n, bid: sec.bid, ask: sec.ask, bq: sec.bq, aq: sec.aq }); H.bn++; }
 }
+let bnWs = null; // the current Binance connection; a replaced one is ignored if it ever wakes up
 function binance() {
   const ws = new WebSocket(BN_WS);
+  bnWs = ws;
   ws.onopen = () => log('binance connected');
   ws.onmessage = (m) => {
+    if (ws !== bnWs) { try { ws.close(); } catch { /* replaced socket */ } return; }
     const { stream, data } = JSON.parse(m.data);
     const s = Math.floor(Date.now() / 1000);
     if (!sec || sec.s !== s) { flushSecond(); sec = { s, o: null, h: -Infinity, l: Infinity, c: null, bv: 0, sv: 0, n: 0, bid: sec?.bid, ask: sec?.ask, bq: sec?.bq, aq: sec?.aq }; }
@@ -134,7 +138,7 @@ function binance() {
       sec.bid = +data.b; sec.ask = +data.a; sec.bq = +data.B; sec.aq = +data.A;
     }
   };
-  ws.onclose = () => { H.bnDrops++; log('binance disconnected; reconnecting'); setTimeout(binance, 2000); };
+  ws.onclose = () => { if (ws !== bnWs) return; H.bnDrops++; log('binance disconnected; reconnecting'); setTimeout(() => { if (bnWs === ws) binance(); }, 2000); };
   ws.onerror = () => {};
 }
 
@@ -300,9 +304,113 @@ async function brti() {
     briLast = s;
   }
 }
+// ---------- watchdog ----------
+// Dec 9–16, 2026: after a network hiccup every feed went silent without closing, and the recorder kept running
+// with no data for six days (only a restart fixed it). Now, with silence measured against WATCHDOG_MS:
+//   - Binance and BRTI both silent: exit at once; launchd (KeepAlive) starts a fresh process ~30 s later.
+//   - only Binance silent: reconnect Binance in place first; exit if it is still silent a WATCHDOG_MS later.
+//   - only BRTI silent: its requests retry on their own, so exit only after 3 × WATCHDOG_MS (stuck requests),
+//     since every restart also costs ~30 s of Binance data.
+// If the silence lasts over an hour (the internet itself is down), a macOS notification says so, at most every 6 h.
+const WATCHDOG_MS = (() => {
+  const raw = process.env.WATCHDOG_MS, v = Number(raw);
+  if (raw == null || raw === '') return 5 * 60e3;
+  if (!Number.isFinite(v) || v <= 0) { console.log(`WATCHDOG_MS=${raw} is not a positive number of ms; using 5 minutes`); return 5 * 60e3; }
+  return Math.max(v, 3000); // shorter would kill a healthy recorder (Binance writes once a second, BRTI lags ~2 s)
+})();
+const WATCHDOG_FILE = join(DIR, 'watchdog.json');
+function readWatchdog() { try { return JSON.parse(readFileSync(WATCHDOG_FILE, 'utf8')) || {}; } catch { return {}; } }
+function writeWatchdog(wd) { try { writeFileSync(WATCHDOG_FILE, JSON.stringify(wd)); } catch { /* best effort */ } }
+function notify(msg) {
+  if (process.platform !== 'darwin') return;
+  execFile('osascript', ['-e', `display notification "${msg.replace(/["\\]/g, '')}" with title "BTC 15-min recorder"`], () => {});
+}
+let bnReconnectedAt = 0;
+function watchdog() {
+  const now = Date.now();
+  if (now - STARTED < WATCHDOG_MS) return; // give a fresh process time to connect
+  const silentFor = (k) => now - (last[k] || STARTED);
+  const bnQuiet = silentFor('bn') >= WATCHDOG_MS, briQuiet = silentFor('bri') >= WATCHDOG_MS;
+  if (!bnQuiet) bnReconnectedAt = 0;
+  if (bnQuiet && !briQuiet && !bnReconnectedAt) {
+    log('watchdog: no Binance data; reconnecting Binance');
+    bnReconnectedAt = now;
+    try { bnWs?.close(); } catch { /* replaced below either way */ }
+    binance();
+    return;
+  }
+  const both = bnQuiet && briQuiet;
+  const exit = both || (bnQuiet && now - bnReconnectedAt >= WATCHDOG_MS) || (briQuiet && silentFor('bri') >= 3 * WATCHDOG_MS);
+  const quiet = [['bn', 'Binance', bnQuiet], ['bri', 'BRTI', briQuiet]].filter(([, , q]) => q);
+  const wd = readWatchdog();
+  if (!quiet.length) {
+    if (wd.silentSince) log(`watchdog: data flowing again after ${((now - wd.silentSince) / 60e3).toFixed(0)} min (${wd.restarts || 0} restarts)`);
+    if (wd.silentSince || wd.restarts) writeWatchdog({});
+    return;
+  }
+  if (!exit) return;
+  const silentSince = wd.silentSince || Math.min(...quiet.map(([k]) => last[k] || STARTED));
+  // With one source down and the other recording, two restarts are enough to rule out stuck connections; after
+  // that the source itself is down, and more restarts would only cost data. Keep recording and keep retrying.
+  const capped = !both && (wd.restarts || 0) >= 2;
+  const next = { silentSince, restarts: (wd.restarts || 0) + (capped ? 0 : 1), notifiedAt: wd.notifiedAt || 0, loggedAt: wd.loggedAt || 0 };
+  const hours = (now - silentSince) / 3600e3;
+  const names = quiet.map(([, n]) => n).join(' and ');
+  if (hours >= 1 && now - next.notifiedAt > 6 * 3600e3) {
+    notify(both ? `No market data (Binance and BRTI) for ${hours.toFixed(1)} h; still retrying. Is the internet down?`
+      : `No ${names} data for ${hours.toFixed(1)} h; ${bnQuiet ? 'BRTI' : 'Binance'} is recording. Still retrying.`);
+    next.notifiedAt = now;
+  }
+  if (capped) {
+    if (now - next.loggedAt > 3600e3) { log(`watchdog: still no ${names} data after ${next.restarts} restarts; not restarting again for this outage (the other feed is recording)`); next.loggedAt = now; }
+    if (bnQuiet && now - bnReconnectedAt >= 2 * WATCHDOG_MS) { log('watchdog: retrying Binance in place'); bnReconnectedAt = now; try { bnWs?.close(); } catch { /* replaced */ } binance(); }
+    writeWatchdog(next);
+    return;
+  }
+  writeWatchdog(next);
+  log(`watchdog: no ${quiet.map(([, n]) => n).join(' or ')} data for ${Math.round(Math.max(...quiet.map(([k]) => silentFor(k))) / 6e3) / 10} min; exiting so launchd restarts with fresh connections (restart ${next.restarts})`);
+  try { flushSecond(); status(); } catch { /* exiting anyway */ }
+  setTimeout(() => process.exit(1), 200);
+}
+
 const every = (ms, fn) => { let busy = false; setInterval(async () => { if (busy) return; busy = true; try { await fn(); } catch (e) { log(`${fn.name} failed: ${e.message}`); } finally { busy = false; } }, ms); };
 
 try { gzipFinishedDays(); } catch (e) { log(`gzip failed: ${e.message}`); }
+// ---------- resume after a restart ----------
+// Windows already being watched when the recorder stopped (a watchdog restart, a reboot) would otherwise lose their
+// outcome checks and the rest of their books. From the last 2 hours of day files: windows still open are watched
+// again (without writing a second win/uwin record) and ended windows with no outcome yet get their checks again.
+function resumePending() {
+  const now = Date.now() / 1000, since = now - 2 * 3600;
+  const wins = new Map(), uwins = new Map(), outs = new Set(), uouts = new Set();
+  for (const d of [new Date((now - 86400) * 1000).toISOString().slice(0, 10), today()]) {
+    for (const f of [`${d}.jsonl`, `${d}.jsonl.gz`]) {
+      let text;
+      try { const buf = readFileSync(join(DIR, f)); text = f.endsWith('.gz') ? gunzipSync(buf).toString('utf8') : buf.toString('utf8'); } catch { continue; }
+      for (const line of text.split('\n')) {
+        if (!line || !/"k":"u?(win|out)"/.test(line)) continue;
+        let r; try { r = JSON.parse(line); } catch { continue; }
+        if (!(r.w >= since)) continue;
+        if (r.k === 'win') wins.set(r.w, r); else if (r.k === 'uwin') uwins.set(r.w, r);
+        else if (r.k === 'out') outs.add(r.w); else if (r.k === 'uout') uouts.add(r.w);
+      }
+    }
+  }
+  let watched = 0, checks = 0;
+  for (const [w, r] of wins) {
+    if (now < w + 900) { started.add(w); watchWindow(w, { up: r.up, down: r.down }); watched++; }
+    else if (!outs.has(w)) { settleOnce(w); checks++; }
+  }
+  for (const [w, r] of uwins) {
+    if (now < w + 900) { usStarted.add(w); watchUsWindow(w, w + 900, r.slug); watched++; }
+    else if (!uouts.has(w)) { usSettle(w, r.slug); checks++; }
+  }
+  if (watched || checks) log(`resumed after restart: ${watched} open window(s) watched again, ${checks} outcome check(s) restarted`);
+}
+
+try { resumePending(); } catch (e) { log(`resume failed (recording continues): ${e.message}`); }
+// Started before the first (possibly hanging) requests below, so an outage at startup is caught too.
+setInterval(watchdog, Math.min(60000, Math.max(1000, Math.round(WATCHDOG_MS / 5))));
 binance();
 setInterval(flushSecond, 200);
 await scheduler();

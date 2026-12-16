@@ -2,7 +2,7 @@
 
 The plan for taking the BTC 15-minute Polymarket strategy from research to a go/no-go decision, and, only if the data supports it, to a small automated bot.
 
-Last updated: Dec 8, 2026.
+Last updated: Dec 16, 2026.
 
 ## Where things stand
 
@@ -31,7 +31,14 @@ Last updated: Dec 8, 2026.
 
 **Goal:** about 1,000–2,500 fully recorded windows (96 per day) of both order books plus Binance seconds.
 
-**Status (Dec 8, 2026): the recorder is running on the Mac** (launchd service `com.btc15m.recorder`, since Dec 8
+**Status (Dec 16, 2026): an outage set Phase 1 back about a week.** From Dec 9 16:16 UTC to Dec 16 02:02 UTC
+(154 hours) every feed went silent without closing. The recorder kept running, logged an error every 30 s, and
+recorded nothing until the Mac restarted. Step 5 (a watchdog) now restarts it when its feeds go quiet, and
+`check_recording.mjs` counts recorded time only, listing outages separately. Recorded so far: 1.4 days, 134 global
+and 133 US settled windows, 0.39% missing seconds. At 96 windows a day, Phase 1 finishes around **Dec 25** if nothing
+else breaks.
+
+**Earlier status (Dec 8, 2026): the recorder is running on the Mac** (launchd service `com.btc15m.recorder`, since Dec 8
 07:32 UTC) and records the global book live, BRTI per second (live), Binance per second, and both venues' outcomes.
 **No live US book, by decision (Dec 8, 2026, step 1b):** the public gateway serves it from a 30-second cache, and
 the live feed would need a Polymarket US API key, which you chose not to set up. Check the recording
@@ -73,11 +80,18 @@ daily with `node src/check_recording.mjs`. Details are in the README ("Record se
    recorded once per second with the time each second was first seen (`bri`), and gaps are filled from the last hour.
    `check_recording.mjs` measures how often a Binance-based result matches each venue's official result.
 
+5. ✅ **Watchdog (added Dec 16, 2026, after the outage above).** Binance and BRTI both silent for 5 minutes: the
+   recorder exits and launchd restarts it with fresh connections ~30 s later. Only Binance silent: it reconnects
+   Binance in place first, and exits if that doesn't help within 5 minutes. Only BRTI silent: it exits after 15
+   minutes (BRTI requests retry by themselves; each restart costs ~30 s of Binance data). If no data comes back for
+   an hour, a macOS notification says so, at most every 6 hours. State: `data/live/watchdog.json`; restarts are in
+   the recorder log. Test with a short `WATCHDOG_MS`.
+
 **What this means for Phase 2:** 10 seconds before a window opens, the BRTI series already holds 50 of the 60 seconds
 that fix the price to beat, and the recorder keeps when each second was first visible. So the replay can test
 "decide at −10/−5/−2 s" against the US book with what a bot really could have known.
 
-**Done when:** at least 10 days of continuous recording, at least 1,000 settled windows on each venue, and under 1% missing seconds.
+**Done when:** at least 10 days recorded in total (outages excluded), at least 1,000 settled windows on each venue, and under 1% missing seconds.
 
 ## Phase 2: Analyze speed and venue differences (1–2 days of work)
 
@@ -147,7 +161,8 @@ An automated bot is the only way to act within seconds. A person in the app is t
 | Week | Work |
 |---|---|
 | 0 | ✅ Done Dec 8, 2026: recorder with BRTI, US outcomes, health checks; running on the Mac. A live US book waits on an API key (step 1b) |
-| 1–3 | Recording runs; weekly sanity checks |
+| 1 | ⚠️ Dec 9–16: 154-hour outage, nothing recorded; watchdog added Dec 16 |
+| 1–3 | Recording runs (Phase 1 now expected around Dec 25); check with `node src/check_recording.mjs` |
 | 3–4 | Phase 2 analysis and the go/no-go decision |
 | 4–9 | Phase 3 paper bot (only if Phase 2 passes) |
 | 9+ | Phase 4 small live deployment (only if paper passes, and only once you enable it) |
