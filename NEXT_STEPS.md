@@ -241,6 +241,72 @@ Run `node src/replay_live.mjs` on the **global** book (live). With no live US bo
 
 If it fails, **stop here.** The conclusion is then that this market is efficient for a retail participant. Keep the web tool only as an informational predictor.
 
+## Phase 2b: The settlement-aware strategy, and why it also fails (Dec 30, 2026)
+
+Phase 2 only ever decided in a 40-second band around the **open** - the one moment when nothing about a window is
+known yet. But these markets settle on arithmetic we record in full: a window pays Up if the average of its last
+60 seconds is at least the average of the 60 seconds before it started. Once a window opens, its opening reference
+is a fixed known number, and the only unknown left is where one 60-second average lands. That is a probability
+question about a price path, not something a classifier has to learn, and it sharpens every second the window
+runs. `src/settlement_strategy.mjs` asks it.
+
+**As a predictor it is a large improvement.** Direction accuracy, using only what is known at that second:
+
+| Decision point | w+60s | w+240s | w+360s | w+600s | w+810s | w+870s |
+|---|---|---|---|---|---|---|
+| Settlement probability | 60.7% | 68.8% | 74.1% | 82.4% | 91.5% | 98.4% |
+
+against the trained model's 54.2%. The error floor is 0.7%: Binance per-second prices disagree with the official
+outcome in 9 of 1,226 windows however good the arithmetic is.
+
+**And it appeared to clear almost the whole gate.** Eight of 33 timing x margin cells passed **5 of 6** -
+bootstrap lower bound above zero, profit factor above 1.25, both halves profitable, still profitable at the full
+US fee *and* with a cent of slippage - failing only the 1,000-bet count. The best, w+300s at margin 0.06, showed
++0.1063 per share with a 95% range of +0.0310 to +0.1734. Unlike Phase 2's wandering best cell, these were
+coherent: w+180s to w+300s was good across every margin, and the edge grew with the margin.
+
+**Two tests say it is not real anyway, and both are in the script.**
+
+1. **The book is better calibrated than the model.** Mean absolute error against realised frequency, by band:
+
+   | Decision point | Model | Book's own mid |
+   |---|---|---|
+   | w+120s | 0.0388 | **0.0335** |
+   | w+240s | 0.0396 | **0.0355** |
+   | w+360s | 0.0350 | **0.0289** |
+   | w+600s | 0.0179 | **0.0176** |
+
+   The price is closer to the truth than the model at every point. A strategy cannot beat a number that knows
+   more than it does, so an edge that shows up in a backtest anyway has to be selection. The model is
+   specifically overconfident on favourites - at w+240s it says 0.840 for a band that comes in at 0.791 - and the
+   margin filter buys exactly where the model most exceeds the price, which is exactly where it is most wrong.
+
+2. **There is no favourite-longshot bias to harvest.** Buying by the book's price alone, with no model, win rates
+   track the implied percentages within a point or two across every band and every decision time (54.5% at an
+   implied 54.9%; 79.1% at 74.1%; 96.5% at 96.1%), and most bands lose by roughly the fee. The scattered positive
+   bands do not repeat across times - the 0.7-0.8 band is -0.0184 at w+120s, +0.0411 at w+240s, +0.0082 at w+360s.
+
+So the 5-of-6 cells were the luckiest few of 33 heavily overlapping tests. **Two unrelated strategies - a trained
+model at the open and settlement arithmetic mid-window - now fail against the same book, and the calibration test
+says why: this book is simply better informed than either.** A third variation would be looking for the same noise.
+
+**Liquidity closes the last door.** The further into a window, the more the outcome is known and the less there is
+to buy: the side the probability favours has nothing resting on it in 0.1% of windows at w+240s, 5.3% at w+720s,
+32.9% at w+810s and **86.9% at w+870s**. By the time it is nearly certain, nobody is selling it. The one place the
+information is decisive is the one place the market is gone.
+
+**Verdict: stop trading this.** Nothing in the recording supports a bot, and the honest estimate for one built on
+the cells above is a loss of roughly the fee, 1-3% per bet. What would change the answer is not more analysis of
+the same data: it is the **US venue**, the one hypothesis this project never got to test, because its book was
+never recorded live (step 1b). Everything above is the global book. Testing it needs the US book recorded live,
+which needs a Polymarket US API key; with that, `settlement_strategy.mjs` and `phase2.mjs` both run against it
+unchanged. That is the only experiment left that could overturn this, and it is a real one - question 2's
+global-vs-US comparison was always where the edge was supposed to be.
+
+**Worth keeping regardless:** the settlement probability is a genuinely better live number than the trained model
+and costs nothing to compute. Putting it in the web tool would make the predictor materially more useful as an
+informational tool, which is what this project now is.
+
 ## Phase 3: Paper-trading bot (at least 30 days, only if Phase 2 passes)
 
 An automated bot is the only way to act within seconds. A person in the app is too slow, and pays about 5× the fee.

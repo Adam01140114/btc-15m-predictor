@@ -65,6 +65,7 @@ node src/record_live.mjs        # both Polymarket books + BRTI + Binance (per se
 node src/check_recording.mjs    # how the recording is going, against Phase 1's "done when"
 node src/replay_live.mjs 0.05 0.02 10   # fee rate, required edge, shares: profit if you decide 10/5/2 s before the open or 0.25–30 s after
 node src/phase2.mjs             # Phase 2: all five questions and the decision gate, with bootstrap ranges
+node src/settlement_strategy.mjs # Phase 2b: the settlement-aware strategy, its calibration and the no-model control
 node src/measure_latency.mjs    # Binance feed delay, and whether a silent second is the feed or this Mac
 node src/test_recorder.mjs      # tests (live, read-only; add --offline to skip the network parts)
 ```
