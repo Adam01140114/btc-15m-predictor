@@ -180,6 +180,49 @@ that fix the price to beat, and the recorder keeps when each second was first vi
 
 ## Phase 2: Analyze speed and venue differences (1–2 days of work)
 
+**Status (Dec 30, 2026): run, and the decision gate FAILS.** `node src/phase2.mjs` answers all five questions
+from the recording and checks the gate. No timing meets more than 4 of the 6 requirements, at any of three latency
+assumptions. Full output and reasoning below; the short version is that the mechanism Phase 2 was looking for is
+real, and an edge after fees is not.
+
+| Question | Answer |
+|---|---|
+| 1. Does deciding early beat the asks on the book? | Point estimates are positive before the open (+0.02 to +0.05 per share at -10/-5/-2 s) and roughly zero or negative from 1 s after it. **But every one of the 48 timing x margin cells has a 95% day-block bootstrap range that spans 0.** Best case is about 1.9 standard errors. |
+| 2. How fast does the book reprice? | **Not instantly - this part is encouraging.** Median 5.9 s for the Up mid to close half the gap to the model's probability; only 23% within 1 s, 47% within 5 s, 72% within 20 s (576 windows where the two started more than 2c apart). There is a real window to act in. |
+| 3. What latency can this Mac achieve? | **Comfortably enough.** Binance feed delay p95 112 ms (`src/measure_latency.mjs`, 4,029 samples); US gateway book request p95 105 ms median across 1,230 windows. About 217 ms to see and act, against the 500 ms the replay had assumed. Order *placement* latency is still untested - it needs an API key (step 1b) - and will be worse than a GET. |
+| 4. Is there enough size? | **Yes, never the binding constraint.** Median 91-743 shares at the best ask depending on timing; 94-96% of quotes could fill a $10 bet and 74-88% a $25 bet. |
+| 5. Fee sensitivity | Not the binding constraint either. The positive cells stay positive at the full API fee (Theta = 0.0695) and with +1c slippage. What kills them is that they are not distinguishable from zero in the first place. |
+
+**Why this is a fail and not a near miss.** Three things, and the third is the one that settles it:
+
+1. **Not enough bets to evaluate the gate at all.** The gate wants 1,000 bets at one timing; the most any cell
+   produces is 796, and that is at margin 0, where every non-negative-EV quote is taken. Reaching 1,000 bets needs
+   roughly 1,750-2,250 priced windows depending on timing - about 18-23 days of clean recording against the 12.9
+   recorded. **Phase 1's finish line was set at about half what Phase 2's gate needs**: 1,000 settled *windows*
+   yields only ~500-800 *bets*. That is a flaw in this plan, not a finding about the market.
+2. **Profit factor never reaches 1.25** except in one cell of one latency scenario (1.25 exactly, on 202 bets).
+3. **The best cell is not stable, and it moves the wrong way.** Change only the assumed order-landing delay and the
+   winner changes identity and grows:
+
+   | Assumed landing delay | Best cell | Bets | Per share | Profit factor | Checks |
+   |---|---|---|---|---|---|
+   | 0.105 s (measured p95) | -10 s, margin 0.01 | 241 | +0.0480 | 1.22 | 3/6 |
+   | 0.5 s (the old assumption) | -2 s, margin 0.03 | 153 | +0.0376 | 1.17 | 3/6 |
+   | 1.0 s (pessimistic) | -5 s, margin 0.02 | 202 | +0.0552 | 1.25 | 4/6 |
+
+   A genuine speed edge has to **shrink** as execution gets slower. This one grows: the apparent edge is largest
+   when the order is assumed to land *latest*. Together with a winner that jumps between -10 s, -5 s and -2 s on a
+   change of assumption, that is the signature of picking the luckiest of 48 cells, not of an edge. Choosing the
+   best cell and then asking whether it is significant is exactly how noise gets promoted, and it is why the gate
+   says "one fixed timing chosen in advance" - which this analysis, testing all 48, did not honour.
+
+**So, per this plan's own rule, the conclusion is "stop here":** for a retail participant this market is efficient,
+and the web tool stays an informational predictor. The one honest alternative is to treat today as the
+hypothesis-generating run it actually was, **fix a timing in advance now** and test it only on windows recorded
+from here - roughly 13 more days to reach 1,000 bets at -2 s, or about 26 days to halve the bootstrap range, which
+is what it would take for +0.034 per share to clear zero if it is real. That is a decision to make deliberately,
+not by drifting into it: re-running the same grid on more data and keeping the best cell would repeat the mistake.
+
 Run `node src/replay_live.mjs` on the **global** book (live). With no live US book (step 1b), the US side can't be tested for speed; question 2's global-vs-US comparison and the US parts of questions 3–5 are out unless step 1b is revisited. Answer these questions in order:
 
 1. **Does a pre-open decision (−10 s, −5 s, −2 s) beat the asks actually on the book?** Report win rate, profit per share, a day-block bootstrap 95% range, and the share of bets skipped for thin liquidity.
