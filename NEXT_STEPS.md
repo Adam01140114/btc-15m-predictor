@@ -2,7 +2,7 @@
 
 The plan for taking the BTC 15-minute Polymarket strategy from research to a go/no-go decision, and, only if the data supports it, to a small automated bot.
 
-Last updated: Dec 16, 2026.
+Last updated: Dec 30, 2026.
 
 ## Where things stand
 
@@ -31,7 +31,22 @@ Last updated: Dec 16, 2026.
 
 **Goal:** about 1,000–2,500 fully recorded windows (96 per day) of both order books plus Binance seconds.
 
-**Status (Dec 16, 2026): an outage set Phase 1 back about a week.** From Dec 9 16:16 UTC to Dec 16 02:02 UTC
+**Status (Dec 30, 2026): three of the four gates are met; the last one is data quality.** 14.7 days recorded,
+1,409 settled global and 1,400 settled US windows - all past target. Missing seconds are **1.97%** against a target
+of under 1%, and **88% of that is Dec 24-25 alone** (18.59% and 6.86% missing on those two days; every other day is
+under 0.7%, and the whole record without those two days is 0.27%). So this is a bookkeeping decision, not a data
+problem: exclude that two-day patch as a known outage and Phase 1 is done now, or let it dilute - about 14 more
+clean days, around **Jan 13**. A second outage cost 32.1 hours on Dec 29-30 (step 6), which is why the gate has not
+already cleared on its own.
+
+Binance reproduces the official result 99.3% of the time (global) and 99.2% (US), and the recorded BRTI seconds
+reproduce the US open and close exactly in 1,399 of 1,400 windows, and the direction in 1,400 of 1,400 - the
+measurement Phase 2's speed question rests on.
+
+**The 70% API fee rebate ends Dec 31, 2026.** Phase 2 question 5 already requires the result to hold at full fees
+(Theta = 0.0695), so no plan changes, but from Jan 1 the live fee is the full one unless it is extended.
+
+**Earlier status (Dec 16, 2026): an outage set Phase 1 back about a week.** From Dec 9 16:16 UTC to Dec 16 02:02 UTC
 (154 hours) every feed went silent without closing. The recorder kept running, logged an error every 30 s, and
 recorded nothing until the Mac restarted. Step 5 (a watchdog) now restarts it when its feeds go quiet, and
 `check_recording.mjs` counts recorded time only, listing outages separately. Recorded so far: 1.4 days, 134 global
@@ -86,6 +101,26 @@ daily with `node src/check_recording.mjs`. Details are in the README ("Record se
    minutes (BRTI requests retry by themselves; each restart costs ~30 s of Binance data). If no data comes back for
    an hour, a macOS notification says so, at most every 6 hours. State: `data/live/watchdog.json`; restarts are in
    the recorder log. Test with a short `WATCHDOG_MS`.
+
+6. ✅ **Outside keepalive (added Dec 30, 2026, after the second outage).** Step 5 can only act while the recorder is
+   running, and on Dec 29-30 that was the part that failed. The watchdog did its job - it saw the silence and exited
+   so launchd would start a fresh process - and **nothing started one**. The recorder stayed dead for 32.1 hours,
+   from 08:38 UTC on the 29th until the Mac was rebooted at 07:57 local on the 30th. Nobody noticed, because the only
+   thing watching the recorder was the recorder. (That launchd session died with the reboot, so why it never
+   restarted the job is not recoverable.)
+   `src/keepalive.mjs` now runs as its own launchd job (`com.btc15m.keepalive`, every 5 minutes) and watches from
+   outside. The recorder rewrites `data/live/status.json` every minute; if that file goes more than 12 minutes stale
+   the recorder is not writing - dead, wedged, or never restarted - and this `launchctl kickstart -k`s it, logs to
+   `~/Library/Logs/btc-15m/keepalive.log` and sends a macOS notification (at most every 6 h). 12 minutes sits well
+   clear of step 5, which acts at 5 minutes and is back in ~30 s, so the two never fight. A job that is not loaded at
+   all cannot be kickstarted, so that case is logged and notified as needing a person. It stays silent while the
+   recorder is healthy. State: `data/live/keepalive.json`.
+   Verified Dec 30: launchd fires it on schedule (runs 2 to 4 over ten minutes, each exit 0, with `HOME`, `USER` and
+   homebrew `node` on `PATH`); it ignores a healthy recorder; it detects a stale status file and the
+   running-but-not-writing case; it restarted the live recorder (pid 992 to 23001, both open windows resumed); it
+   reports the recovery on the next run and then goes quiet; and an unloaded job is reported as needing a person.
+   Note when testing by hand: back-dating `status.json` while the recorder is alive proves nothing, because the
+   recorder rewrites it within the minute. Test with `node src/keepalive.mjs --dry-run`.
 
 **What this means for Phase 2:** 10 seconds before a window opens, the BRTI series already holds 50 of the 60 seconds
 that fix the price to beat, and the recorder keeps when each second was first visible. So the replay can test
@@ -147,6 +182,10 @@ An automated bot is the only way to act within seconds. A person in the app is t
 - **Monthly:** `node src/download_binance.mjs`, then `node src/export_model.mjs`, then `git subtree push --prefix web origin gh-pages`. This keeps the web tool's model current.
 - **Watch for rule changes:** Polymarket fee schedules have changed twice in 2026 (global 0.01 → 0.05; the US API rebate is temporary). Re-run `src/qualify.mjs` and the replay whenever fees change.
 - **Re-check settlement sources yearly:** the global market uses Chainlink, the US market uses BRTI.
+- **Check the recording is still running:** `node src/check_recording.mjs` lists outages separately from recorded
+  time. Both silence-catchers should be loaded - `launchctl list | grep btc15m` should show
+  `com.btc15m.recorder` and `com.btc15m.keepalive`. The keepalive log is silent while things are healthy, so a
+  quiet `~/Library/Logs/btc-15m/keepalive.log` is the good outcome, not a sign it is not working.
 
 ## Not worth more time (already tested, no edge)
 

@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Checks every 5 minutes that the recorder is actually recording, and restarts it when it is not.
+
+  This is deliberately a second job rather than more code inside the recorder. The recorder's own watchdog can
+  only act while the recorder is running; on Dec 29-30, 2026 it correctly exited so launchd would start a fresh
+  process, nothing did, and 32 hours were lost with nobody watching. src/keepalive.mjs explains both outages.
+
+  Install:  cp com.btc15m.keepalive.plist ~/Library/LaunchAgents/
+            launchctl load ~/Library/LaunchAgents/com.btc15m.keepalive.plist
+  Stop:     launchctl unload ~/Library/LaunchAgents/com.btc15m.keepalive.plist
+  Log:      tail -f ~/Library/Logs/btc-15m/keepalive.log   (silent while the recorder is healthy)
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.btc15m.keepalive</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/platnm</string>
+    <key>USER</key>
+    <string>platnm</string>
+    <key>LOGNAME</key>
+    <string>platnm</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/bin:/usr/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/Users/platnm/Documents/btc-15m-predictor/src/keepalive.mjs</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/platnm/Documents/btc-15m-predictor</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- A one-shot on a timer, so no KeepAlive: it runs, decides, and exits. -->
+  <key>StartInterval</key>
+  <integer>300</integer>
+  <key>StandardOutPath</key>
+  <string>/Users/platnm/Library/Logs/btc-15m/keepalive.launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/platnm/Library/Logs/btc-15m/keepalive.launchd.log</string>
+</dict>
+</plist>
