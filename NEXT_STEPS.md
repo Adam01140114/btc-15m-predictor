@@ -295,6 +295,24 @@ to buy: the side the probability favours has nothing resting on it in 0.1% of wi
 32.9% at w+810s and **86.9% at w+870s**. By the time it is nearly certain, nobody is selling it. The one place the
 information is decisive is the one place the market is gone.
 
+**The plumbing explains all of it, in one number** (`node src/microstructure.mjs`, over 3,617,682 top-of-book
+snapshots). The global book's spread is **one tick at every percentile from p10 to p90** - always 1.00c, the
+minimum the rules allow. Set that beside the fee:
+
+| Mid price | Half-spread a maker could earn | Taker fee at 0.05 | At 0.0695 |
+|---|---|---|---|
+| 0.20-0.30 | 0.50c | 0.94c | 1.30c |
+| 0.40-0.60 | 0.50c | 1.25c | 1.74c |
+| 0.70-0.80 | 0.50c | 0.94c | 1.30c |
+| 0.80-0.90 | 0.50c | 0.64c | 0.89c |
+
+**The taker fee is wider than the entire spread.** You pay more to enter than the spread is worth, at every price.
+That is the structural reason a retail taker loses here, and no model changes it. It also closes the last
+non-predictive play: a maker buying the bid and selling the ask earns at most half a tick a side, against makers
+whose prices beat every model here on calibration. There is flow to work with - median 1,097 trades and about
+26,000 shares a window, so roughly $260 of spread per window shared among every maker - but being the
+worst-informed participant in a one-tick market is not a plan.
+
 **Verdict: stop trading this.** Nothing in the recording supports a bot, and the honest estimate for one built on
 the cells above is a loss of roughly the fee, 1-3% per bet. What would change the answer is not more analysis of
 the same data: it is the **US venue**, the one hypothesis this project never got to test, because its book was
