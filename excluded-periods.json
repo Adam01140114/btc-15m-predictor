@@ -1,0 +1,10 @@
+{
+  "_comment": "Stretches of live recording that are known bad and must not count toward Phase 1's 'done when' gates, the replay's profit figures, or anything else that reads the day files. Every reader honours this through src/live_files.mjs, so a period is written down once, here. 'from' is inclusive, 'to' is exclusive, both ISO-8601 UTC. Excluded time is taken off the recorded total, not counted as missing seconds, and every window that opens inside a period is dropped. Add a period only for a fault in the recording, never because the data is inconvenient, and always say why.",
+  "periods": [
+    {
+      "from": "2026-12-24T00:00:00Z",
+      "to": "2026-12-26T00:00:00Z",
+      "why": "Known-bad recording: the recorder was being starved of CPU by other work on this Mac and lost whole seconds. 2,969 separate gaps across these two UTC days, nearly all 1-5 seconds, concentrated from Dec 24 22:00 to Dec 25 08:00 UTC (16,021 of Dec 25's 16,056 missing seconds fall in those eight hours), with a smaller patch on Dec 24 01:00-03:00 and 09:00. No gap reached ten minutes, so the outage rule caught none of it and every second counted as missing: 6.86% of Dec 24 and 18.59% of Dec 25, against a 1% target, which is 88% of every missing second ever recorded. Not the feed and not the network: a second connection to the same Binance stream, run during the same fault on Dec 30, saw 0 silent seconds in 176 seconds. Binance never disconnected, the recorder logged nothing and the windows all settled normally (96/96 both days, both venues), which is why this looked like a flaky upstream for a week. Cause and fix are in NEXT_STEPS.md step 7; fixed Dec 30, 2026, so this is a closed fault, not an ongoing one. The windows themselves settled fine, but the per-second Binance bars across these days are filed under the wrong seconds, and those bars are what Phase 2's speed question rests on."
+    }
+  ]
+}

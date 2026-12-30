@@ -98,26 +98,47 @@ function rollover() {
 const watching = new Set(); // US windows being polled now
 function status() {
   const now = Date.now(), ago = (k) => (last[k] ? Math.round((now - last[k]) / 1000) : null), warnings = [];
+  const recentMiss = recentMissingPct();
   if (now - STARTED > 120000) {
     if (!(ago('bn') <= 120)) warnings.push('no Binance data for over 2 minutes');
     if (!(ago('bri') <= 120)) warnings.push('no BRTI prices for over 2 minutes');
     if (watching.size && !(ago('ub') <= 120)) warnings.push('a US window is open but no US book for over 2 minutes');
+    // Phase 1 wants under 1% missing seconds. Over that for a quarter of an hour is worth saying out loud while
+    // it is happening: the usual cause is this Mac being too busy to let the recorder read its socket, which
+    // shows up as whole seconds filed under the second the backlog arrived, and never as a disconnect.
+    if (recentMiss !== null && recentMiss >= 1) warnings.push(`${recentMiss}% of the last ${RECENT_SEC / 60} minutes of Binance seconds are missing (machine too busy?)`);
   }
   // This Mac's disk filled up once (Nov 2026): say so well before the recording could add to that.
   try { const fs = statfsSync(DIR), free = fs.bavail * fs.bsize; if (free < 2e9) { warnings.push(`only ${(free / 1e9).toFixed(1)} GB free on the disk`); log(`low disk space: ${(free / 1e9).toFixed(1)} GB free`); } } catch { /* no statfs */ }
   const st = { updated: new Date(now).toISOString(), runningSince: new Date(STARTED).toISOString(), secondsSinceLast: Object.fromEntries(Object.keys(last).sort().map((k) => [k, ago(k)])),
-    today: summary(H, now), warnings };
+    recentBinanceMissingPct: recentMiss, today: summary(H, now), warnings };
   writeFileSync(join(DIR, 'status.json.tmp'), JSON.stringify(st, null, 2)); renameSync(join(DIR, 'status.json.tmp'), join(DIR, 'status.json'));
 }
 
 // ---------- Binance: per-second bars of trades + last best bid/ask ----------
 let sec = null;
+// The seconds written in the last RECENT_SEC, so status() can say how the recording is going *now*. The daily
+// average hides a stall: on Dec 30, 2026 the recorder lost 13% of one hour while status.json said "no warnings",
+// because a day that is 4 hours old and 6% short still looks like a day that is merely young.
+const RECENT_SEC = 900;
+let recent = [];
 // Writes the current second once it is over (called on the first message of the next second, and
 // by a timer so quiet seconds still get written).
 function flushSecond() {
   if (!sec || sec.done || sec.s >= Math.floor(Date.now() / 1000)) return;
   sec.done = true;
-  if (sec.n || sec.bid) { write({ k: 'bn', s: sec.s, o: sec.o, h: sec.n ? sec.h : null, l: sec.n ? sec.l : null, c: sec.c, bv: +sec.bv.toFixed(5), sv: +sec.sv.toFixed(5), n: sec.n, bid: sec.bid, ask: sec.ask, bq: sec.bq, aq: sec.aq }); H.bn++; }
+  if (sec.n || sec.bid) { write({ k: 'bn', s: sec.s, o: sec.o, h: sec.n ? sec.h : null, l: sec.n ? sec.l : null, c: sec.c, bv: +sec.bv.toFixed(5), sv: +sec.sv.toFixed(5), n: sec.n, bid: sec.bid, ask: sec.ask, bq: sec.bq, aq: sec.aq }); H.bn++; recent.push(sec.s); }
+}
+// Missing seconds over the last RECENT_SEC, or null before there is enough history to judge. Counted against the
+// clock, so seconds the recorder never filed - the failure mode here - count as missing.
+function recentMissingPct() {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const from = Math.max(nowSec - RECENT_SEC, Math.ceil(STARTED / 1000) + 30); // skip the first 30 s of a fresh start
+  recent = recent.filter((s) => s > nowSec - RECENT_SEC - 60);
+  const span = nowSec - from;
+  if (span < 300) return null;
+  const got = recent.filter((s) => s > from && s <= nowSec).length;
+  return +(100 * Math.max(0, 1 - got / span)).toFixed(2);
 }
 let bnWs = null; // the current Binance connection; a replaced one is ignored if it ever wakes up
 function binance() {

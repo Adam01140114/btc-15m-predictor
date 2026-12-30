@@ -75,16 +75,20 @@ What the recorder writes, one JSON line per record, into `data/live/YYYY-MM-DD.j
 | **Polymarket US** (public gateway `gateway.polymarket.us`, no account or API key) | `uwin` window (slug from the series list, fee Θ, tick); `ub` top 5 levels of the Up book every 10 s from 3 min before the open to the close, written when it changes, with its `age` (**the gateway serves the book from a 30-second cache, so these are snapshots up to 30 s old, not a live book**; see below), the exchange's clock (`ts`), shares traded and the last trade; `urt` request times per window; `uout` official outcome with the published open and close |
 | **BRTI** (the US settlement price, gateway `asset-prices`) | `bri` one value per second with the time it was first seen; seconds missed while the recorder was down are filled in from the last hour (`seen: null`) |
 | **Binance** (WebSocket) | `bn` per-second bar: trades, taker buy/sell volume, best bid/ask |
-| **Health** | `day` summary per venue at the end of each UTC day (also in the log); `data/live/status.json`, rewritten every minute with counts and warnings (no data for 2 min, low disk) |
+| **Health** | `day` summary per venue at the end of each UTC day (also in the log); `data/live/status.json`, rewritten every minute with counts, `recentBinanceMissingPct` (the last 15 minutes) and warnings (no data for 2 min, over 1% of the last 15 minutes of seconds missing, low disk) |
 
 Finished days are gzipped to `.jsonl.gz` (the copy is checked before the original is removed); the replay and the check read both. The recorder is safe to stop and restart.
 
-**On the Mac it runs all the time** as a launchd service, `com.btc15m.recorder` (`~/Library/LaunchAgents/com.btc15m.recorder.plist`; starts at login, restarts if it stops). Log: `~/Library/Logs/btc-15m/recorder.log`.
+**On the Mac it runs all the time** as a launchd service, `com.btc15m.recorder` (starts at login, restarts if it stops). Log: `~/Library/Logs/btc-15m/recorder.log`. The plist is kept in the repo as `com.btc15m.recorder.plist`; copy it to `~/Library/LaunchAgents/` to install. It sets `ProcessType` to `Interactive`, which matters: at the default priority this Mac's other work starves the recorder of CPU and it silently loses whole seconds (see NEXT_STEPS.md, step 7). **`kickstart` does not re-read the plist** - after changing it, `bootout` then `bootstrap`.
+
+A second job, `com.btc15m.keepalive` (`com.btc15m.keepalive.plist`, every 5 minutes), watches the recorder from outside and restarts it if it stops writing; it also repeats any warning the recorder raises about itself. Log: `~/Library/Logs/btc-15m/keepalive.log`, silent when all is well.
+
+Known-bad stretches of recording are listed in `excluded-periods.json`, with the reason. `src/live_files.mjs` applies it for every reader, so excluded time counts toward nothing: it comes off the recorded total rather than counting as missing seconds, and no window inside it reaches any figure.
 
 ```bash
 node src/check_recording.mjs                                     # daily check
 tail -20 ~/Library/Logs/btc-15m/recorder.log                     # recent log
-launchctl kickstart -k gui/$(id -u)/com.btc15m.recorder          # restart (after changing record_live.mjs)
+launchctl kickstart -k gui/$(id -u)/com.btc15m.recorder          # restart (after changing record_live.mjs; NOT enough after changing the plist)
 launchctl bootout gui/$(id -u)/com.btc15m.recorder               # stop it
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.btc15m.recorder.plist   # start it again
 ```

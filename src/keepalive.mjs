@@ -69,15 +69,33 @@ async function main() {
   const staleFor = Number.isFinite(updated) ? now - updated : null;
   const pid = await jobPid();
 
-  // Writing within the window: nothing to do. Say so only if this had been complaining, so a healthy
-  // recorder leaves no log at all.
+  // Writing within the window: nothing to do, bar any warning the recorder is raising about itself. Say something
+  // only if this had been complaining or the recorder is, so a healthy recorder leaves no log at all.
   if (staleFor !== null && staleFor < STALE_MS) {
+    const next = { ...state };
     if (state.downSince) {
       const mins = ((now - state.downSince) / 60e3).toFixed(0);
       log(`recorder is writing again after ${mins} min (${state.restarts || 0} restart${state.restarts === 1 ? '' : 's'} from here)`);
       notify(`Recorder is recording again after ${mins} min.`);
-      writeState({});
+      for (const k of ['downSince', 'restarts', 'lastRestartAt', 'notifiedAt']) delete next[k];
     }
+    // A recorder that writes its status file punctually can still be recording badly. On Dec 30, 2026 it lost
+    // 13.6% of an hour's seconds to this Mac being too busy to let it read its socket, and every check here
+    // passed, because the file was never stale. The recorder now says so in status.json; this is the only thing
+    // that reads that file on a timer, so this is where saying it out loud has to happen.
+    const warnings = Array.isArray(status?.warnings) ? status.warnings : [];
+    const warnKey = warnings.join('; ');
+    if (warnings.length) {
+      if (warnKey !== state.warnKey || now - (state.warnLoggedAt || 0) > 3600e3) {
+        log(`recorder is writing, but reports: ${warnKey}`);
+        next.warnKey = warnKey; next.warnLoggedAt = now;
+      }
+      if (now - (state.warnedAt || 0) > 6 * 3600e3) { notify(`Recorder warning: ${warnings[0]}`); next.warnedAt = now; }
+    } else if (state.warnKey) {
+      log('recorder warnings have cleared');
+      for (const k of ['warnKey', 'warnLoggedAt', 'warnedAt']) delete next[k];
+    }
+    if (JSON.stringify(next) !== JSON.stringify(state)) writeState(next);
     return;
   }
 

@@ -31,13 +31,21 @@ Last updated: Dec 30, 2026.
 
 **Goal:** about 1,000–2,500 fully recorded windows (96 per day) of both order books plus Binance seconds.
 
-**Status (Dec 30, 2026): three of the four gates are met; the last one is data quality.** 14.7 days recorded,
-1,409 settled global and 1,400 settled US windows - all past target. Missing seconds are **1.97%** against a target
-of under 1%, and **88% of that is Dec 24-25 alone** (18.59% and 6.86% missing on those two days; every other day is
-under 0.7%, and the whole record without those two days is 0.27%). So this is a bookkeeping decision, not a data
-problem: exclude that two-day patch as a known outage and Phase 1 is done now, or let it dilute - about 14 more
-clean days, around **Jan 13**. A second outage cost 32.1 hours on Dec 29-30 (step 6), which is why the gate has not
-already cleared on its own.
+**Status (Dec 30, 2026): Phase 1 is done. All four gates are met.** 12.9 days recorded, 1,234 settled global and
+1,224 settled US windows, **0.34%** missing seconds against a target of under 1%.
+
+Getting there took one judgement call and one fix:
+
+- **Dec 24-25 is excluded as known-bad recording** (your call, Dec 30), in `excluded-periods.json` with the reason.
+  Those two days held 88% of every missing second ever recorded - 18.59% and 6.86% missing, against under 0.7% on
+  every other day. Excluded time counts toward nothing: it comes off the recorded total rather than counting as
+  missing seconds, and no window inside it reaches any figure. That is what takes 14.7 days to 12.9 and the
+  missing-seconds figure from 1.97% to 0.34%, and it is applied in `src/live_files.mjs`, so every reader honours
+  it, the replay included.
+- **The cause was found and fixed** (step 7). The same fault was still running while this was being decided: 13.6%
+  of the 20:00 UTC hour on Dec 30 was missing. It was never Binance and never the network - the recorder was being
+  starved of CPU by other work on this Mac. Without that fix the gate would have drifted back over 1% within days,
+  and excluding Dec 24-25 would have been papering over a live fault rather than retiring a closed one.
 
 Binance reproduces the official result 99.3% of the time (global) and 99.2% (US), and the recorded BRTI seconds
 reproduce the US open and close exactly in 1,399 of 1,400 windows, and the direction in 1,400 of 1,400 - the
@@ -122,11 +130,53 @@ daily with `node src/check_recording.mjs`. Details are in the README ("Record se
    Note when testing by hand: back-dating `status.json` while the recorder is alive proves nothing, because the
    recorder rewrites it within the minute. Test with `node src/keepalive.mjs --dry-run`.
 
+7. ✅ **The recorder was quietly losing seconds to a busy Mac (found and fixed Dec 30, 2026).** This is what kept
+   the missing-seconds gate from clearing, and it was taken for a flaky upstream feed until a second connection to
+   that same feed proved otherwise.
+
+   **What it looked like:** thousands of tiny gaps - 2,969 of them across Dec 24-25, nearly all 1-5 seconds. No gap
+   reached ten minutes, so the outage rule never caught any of it and every second counted against the gate. Binance
+   reported **0 disconnects**, `status.json` said **no warnings**, the windows all settled normally (96/96, both
+   venues), and the recorder log was clean. Every check the project had said the recording was healthy.
+
+   **What it actually was:** this Mac runs other heavy work (Blender, browsers, several node processes). On Dec 30 it
+   sat at load 18-21 on 10 cores, and the recorder, at the default scheduling priority, was not being run often
+   enough to read its socket. Messages piled up in the kernel buffer; when the recorder finally got the CPU it
+   parsed the whole backlog and stamped every message with `Date.now()` - the second it was parsed in, not the
+   second it happened in. So a stall collapsed several seconds of data into one, and the seconds it belonged to were
+   never written at all. Nothing was lost in transit; it was filed under the wrong second and the rest went missing.
+
+   **How it was pinned down**, because two earlier readings of it were wrong:
+   - A second, independent connection to the *same* Binance stream, run alongside the recorder during a bad stretch,
+     saw **0 silent seconds in 176 seconds**, median 126 messages/s, event lag p95 79 ms. So the feed was perfect and
+     the problem was on this end. Without that comparison the gaps look exactly like a flaky upstream.
+   - The backlog shows up as a burst: the second after an N-second gap holds about (N+1)x the usual trades. Measured
+     against a *local* baseline (median of the 30 preceding seconds) it is unmistakable - 4.0x, 7.3x, 5.0x after 1,
+     2 and 3-second gaps, against 1.00x for seconds with no gap before them. **Measured against the global mean it
+     is invisible** (14.5 vs 13.4), because trades per second run median 3 and max 849 and the mean is all tail.
+     The first attempt at this test used the mean, found nothing, and wrongly cleared the backlog explanation.
+
+   **The fix:** `ProcessType` `Interactive` in `com.btc15m.recorder.plist`, which puts the recorder in a band macOS
+   does not throttle (priority 31 rather than 20; negative `Nice` is not available to a user agent). Verified under
+   **equal or heavier load** - Blender at 373% CPU, four node processes at ~80% each, load 15.8-21.2 - where the
+   rate went from **13.6% of the 20:00 hour to 0.20%**, holding at 4.6% CPU. The plist now lives in the repo;
+   `kickstart` does **not** re-read it, so changing it means `bootout` then `bootstrap`.
+
+   **So it cannot hide again:** the recorder now measures its own missing seconds over the last 15 minutes
+   (`recentBinanceMissingPct` in `status.json`) and warns above 1% - the Phase 1 threshold - while it is happening.
+   A day's average cannot do this: a day four hours old and 6% short looks the same as a day that is merely young.
+   The keepalive (step 6) repeats any such warning to the log and as a notification, since it is the only thing that
+   reads that file on a timer. Note for whoever tests this next: the per-second bars are still keyed by local parse
+   time, which is fine while the recorder is scheduled promptly and is the thing that breaks when it is not. Keying
+   trades by the exchange's own `T` would make the record right even during a stall, but `btcusdt@bookTicker` on
+   this endpoint carries **no timestamp at all** (only `u`, `s`, `b`, `B`, `a`, `A`), so only the trade side could
+   be fixed that way. It was left alone rather than half-done on a live recorder.
+
 **What this means for Phase 2:** 10 seconds before a window opens, the BRTI series already holds 50 of the 60 seconds
 that fix the price to beat, and the recorder keeps when each second was first visible. So the replay can test
 "decide at −10/−5/−2 s" against the US book with what a bot really could have known.
 
-**Done when:** at least 10 days recorded in total (outages excluded), at least 1,000 settled windows on each venue, and under 1% missing seconds.
+**Done when:** at least 10 days recorded in total (outages excluded), at least 1,000 settled windows on each venue, and under 1% missing seconds. **Met on Dec 30, 2026** - 12.9 days, 1,234 and 1,224 windows, 0.34% missing. Re-check any time with `node src/check_recording.mjs`, which prints the four gates and lists outages and exclusions separately. Recording continues through Phase 2: more windows only sharpen the answer.
 
 ## Phase 2: Analyze speed and venue differences (1–2 days of work)
 
@@ -182,10 +232,15 @@ An automated bot is the only way to act within seconds. A person in the app is t
 - **Monthly:** `node src/download_binance.mjs`, then `node src/export_model.mjs`, then `git subtree push --prefix web origin gh-pages`. This keeps the web tool's model current.
 - **Watch for rule changes:** Polymarket fee schedules have changed twice in 2026 (global 0.01 → 0.05; the US API rebate is temporary). Re-run `src/qualify.mjs` and the replay whenever fees change.
 - **Re-check settlement sources yearly:** the global market uses Chainlink, the US market uses BRTI.
-- **Check the recording is still running:** `node src/check_recording.mjs` lists outages separately from recorded
-  time. Both silence-catchers should be loaded - `launchctl list | grep btc15m` should show
+- **Check the recording is still running:** `node src/check_recording.mjs` lists outages and exclusions separately
+  from recorded time. Both silence-catchers should be loaded - `launchctl list | grep btc15m` should show
   `com.btc15m.recorder` and `com.btc15m.keepalive`. The keepalive log is silent while things are healthy, so a
   quiet `~/Library/Logs/btc-15m/keepalive.log` is the good outcome, not a sign it is not working.
+- **Check it is recording *well*, not just running:** `recentBinanceMissingPct` in `data/live/status.json` is the
+  last 15 minutes, and anything at or above 1% raises a warning (step 7). A recorder can keep its status file
+  perfectly up to date while losing a tenth of its seconds; that is exactly what happened on Dec 30, 2026, and the
+  only outward sign was that one figure. If it starts climbing, look at what else is running on this Mac before
+  suspecting the feed.
 
 ## Not worth more time (already tested, no edge)
 

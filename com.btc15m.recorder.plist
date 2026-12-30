@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The recorder itself. Install it with:
+    cp com.btc15m.recorder.plist ~/Library/LaunchAgents/
+    launchctl bootout  gui/$(id -u)/com.btc15m.recorder 2>/dev/null
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.btc15m.recorder.plist
+
+  ProcessType Interactive is load-bearing, not decoration. This Mac runs other heavy work (Blender, browsers,
+  several node processes); on Dec 30, 2026 it sat at load 18.6 on 10 cores and the recorder, at the default
+  priority, lost 13.6% of one hour's seconds. Nothing was wrong with the feed - a second connection to the same
+  Binance stream saw 0 silent seconds over the same minutes - and the socket never dropped. The recorder was
+  simply not scheduled often enough to read it, so a backlog of messages all got stamped with the one second in
+  which they were finally parsed, and the seconds they belonged to were never written at all. Interactive puts it
+  in a band macOS does not throttle. Launchd re-reads this only on bootout/bootstrap, not on kickstart.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.btc15m.recorder</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/node</string>
+		<string>/Users/platnm/Documents/btc-15m-predictor/src/record_live.mjs</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/Users/platnm/Documents/btc-15m-predictor</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>30</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>LowPriorityIO</key>
+	<false/>
+	<key>StandardOutPath</key>
+	<string>/Users/platnm/Library/Logs/btc-15m/recorder.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/platnm/Library/Logs/btc-15m/recorder.log</string>
+</dict>
+</plist>
