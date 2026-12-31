@@ -43,7 +43,14 @@ const ONCE = process.argv.includes('--once');
 // The measured entry zone and threshold. Defaults are the backtest's, not taste.
 const ZONE_FROM = Number(arg('from', 180));
 const ZONE_TO = Number(arg('to', 360));
-const MARGIN = Number(arg('margin', 0.04));
+// 10c, not the 4c the fixed-instant sweeps use, and the difference is structural rather than taste. Those sweeps
+// score one chosen second per window; this tool watches 180 of them and takes the first that crosses, which is
+// 180 chances to cross on noise. Backtested as the tool actually behaves (src/backtest_live_rule.mjs), 4c gives
+// 864 calls at +0.0426 a share and a profit factor of 1.21; raising the threshold improves every figure
+// monotonically to a peak at 12c and then turns over at 15c, which is what a real optimum looks like rather than
+// a sample shrinking away. 10c is deliberately one step below that peak - the maximum of a sweep is the value
+// most likely to be overfitted - and it has the steadiest halves in the table (+0.1463 / +0.1520).
+const MARGIN = Number(arg('margin', 0.10));
 const RATE = Number(arg('rate', 0.05));          // global taker fee coefficient
 const SHARES = Number(arg('shares', 10));
 // Never pay 0.85 or more. In the entry zone at this margin, asks of 0.85-1.00 are 227 of 809 signals and return

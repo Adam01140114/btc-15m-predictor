@@ -364,6 +364,17 @@ to make 10c and need better than 90% to break even against a measured 89.9%. `li
 or more; that takes the remaining 582 signals from +0.0507 to +0.0704 a share and the bootstrap floor from
 +0.0148 to +0.0252, for 28% fewer calls to act on.
 
+**The rule the tool applies had never been backtested (`src/backtest_live_rule.mjs`).** Every sweep here scores
+chosen seconds independently, so a window can count four times and a "bet" is a window-second. The tool scans the
+zone and takes the FIRST second that crosses, once per window - 180 chances to cross instead of one. At the 4c
+threshold inherited from the fixed-instant sweeps that rule buys 69.8% of all windows and earns +0.0426 a share
+at a profit factor of 1.21, far worse than the cells that justified it. Raising the threshold improves every
+figure monotonically to a peak at 0.12 and turns over at 0.15. The tool now uses **0.10** - deliberately one step
+below the peak, since the maximum of a sweep is the most overfitted point on it - for 300 bets (24.3% of windows,
+~19 a day), a 74.7% win rate, +0.1484 a share, bootstrap +0.088 to +0.201, profit factor 2.07, and the steadiest
+halves in the sweep (+0.1463 / +0.1520). This threshold was chosen on the same 16 days it is measured on, so the
+honest expectation is below the backtest.
+
 **Still open, and it should stay open:** 16 days, 357 bets in the widest cell, 7 of 33 cells with a bootstrap
 range above zero where ~3 would clear by chance - the contiguity of the hump and the independent z=3.93 are what
 carry this, not the cell count. Keep recording; the sample is the binding constraint, and it is the one thing

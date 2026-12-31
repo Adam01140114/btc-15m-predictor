@@ -118,9 +118,9 @@ node src/live_signal.mjs --once     print the current state as JSON and exit
 - **The arithmetic is `src/settlement_core.mjs`** - the same module the backtest in `settlement_strategy.mjs`
   uses, not a copy of it. A tool that scored live windows with different maths from the backtest that justified
   it would not be measuring the thing that was measured.
-- **It only offers BUY between w+180s and w+360s**, and only at 4c of edge after the window's own fee, with at
-  least 10 shares resting and an ask **under 0.85**. Those numbers are the backtest's, not taste: see "the entry
-  zone" and "why it will not pay 0.85" below.
+- **It only offers BUY between w+180s and w+360s**, taking the first second that shows **10c** of edge after the
+  window's own fee, with at least 10 shares resting and an ask **under 0.85**. Those numbers are the backtest's,
+  not taste: see "the entry zone", "why 10c and not 4c" and "why it will not pay 0.85" below.
 - **Every call is written to `data/signals.jsonl` the moment it is made** and scored against the outcome once the
   window settles, so the page can show what it called and whether it was right. A signal tool nobody can check
   is worth nothing.
@@ -140,6 +140,31 @@ usually resting because it is wrong.
 The quote it fills against is 0.12 s old at the median (p90 0.29 s, worst 4.2 s) with 848 shares behind it at the
 median, and in 215 qualifying signals the offer was never gone a second later - so the backtest is filling at
 prices that were really there, conservatively.
+
+### Why 10c and not 4c
+
+`node src/backtest_live_rule.mjs`. Every sweep in this project scores chosen seconds - w+180s, w+240s, w+300s,
+w+360s - independently, so one window can appear four times and a "bet" is really a window-second. The tool does
+something different: it watches the zone second by second and takes the **first** moment that qualifies, once per
+window. Backtesting that rule as it actually behaves gives a different answer, because scanning 180 seconds for a
+crossing is 180 chances to cross on noise, and the threshold has to be higher to pay for them:
+
+| margin | windows bought | win rate | profit/share | 95% day-block | PF | halves |
+|---|---|---|---|---|---|---|
+| 0.04 | 864 (69.8%) | 65.9% | +0.0426 | +0.019 to +0.066 | 1.21 | 0.050 / 0.034 |
+| 0.06 | 647 (52.3%) | 70.3% | +0.0847 | +0.044 to +0.118 | 1.49 | 0.087 / 0.083 |
+| 0.08 | 448 (36.2%) | 72.5% | +0.1104 | +0.080 to +0.137 | 1.70 | 0.110 / 0.111 |
+| **0.10** | **300 (24.3%)** | **74.7%** | **+0.1484** | **+0.088 to +0.201** | **2.07** | **0.146 / 0.152** |
+| 0.12 | 206 (16.7%) | 75.7% | +0.1656 | +0.122 to +0.209 | 2.27 | 0.138 / 0.215 |
+| 0.15 | 118 (9.5%) | - | +0.1355 | +0.053 to +0.217 | 1.91 | 0.078 / 0.232 |
+
+It improves monotonically to a peak at 0.12 and then **turns over** at 0.15, which is what a real optimum looks
+like rather than a sample quietly shrinking away. The default is **0.10, one step below the peak**, on purpose:
+the maximum of a sweep is the value most likely to be overfitted, and 0.10 has the steadiest two halves in the
+table (+0.1463 and +0.1520) with half again as many bets as 0.12.
+
+Be clear about what this is: a threshold chosen on the same 16 days it is measured on. **Expect less than the
+table, not more.**
 
 ### Why it will not pay 0.85 or more
 
