@@ -46,6 +46,12 @@ const ZONE_TO = Number(arg('to', 360));
 const MARGIN = Number(arg('margin', 0.04));
 const RATE = Number(arg('rate', 0.05));          // global taker fee coefficient
 const SHARES = Number(arg('shares', 10));
+// Never pay 0.85 or more. In the entry zone at this margin, asks of 0.85-1.00 are 227 of 809 signals and return
+// +0.0001 a share, a profit factor of 1.00, with a bootstrap range of -0.058 to +0.049 - a quarter of all the
+// work for nothing. The mechanism is plain: at a 0.90 ask you stake 90c to make 10c, so you need better than 90%
+// to break even and the measured rate is 89.9%. Dropping the band takes the other 582 signals from +0.0507 to
+// +0.0704 a share and lifts the bootstrap floor from +0.0148 to +0.0252.
+const MAX_ASK = Number(arg('maxask', 0.85));
 const WINDOW = 900;
 
 // ---------- the recorder's day files, read forward only ----------
@@ -151,7 +157,7 @@ function state() {
   // so a constant in this file would quietly go wrong.
   const rate = wins.get(w)?.fee ?? RATE;
   const out = { now, w, x, zone: [ZONE_FROM, ZONE_TO], margin: MARGIN, rate, rateDefaulted: !(wins.get(w)?.fee >= 0),
-    market: `https://polymarket.com/event/btc-updown-15m-${w}`, shares: SHARES,
+    market: `https://polymarket.com/event/btc-updown-15m-${w}`, shares: SHARES, maxAsk: MAX_ASK,
     feedAge: lastRecordAt ? now - lastRecordAt : null, verdict: null, why: null, sides: null };
 
   if (out.feedAge === null || out.feedAge > 90) {
@@ -221,6 +227,11 @@ function state() {
     out.why = `the best side (${best.side}) is ${(100 * best.edge).toFixed(1)}c of edge after the fee, under the ${(100 * MARGIN).toFixed(0)}c the backtest required. The book is charging about what this is worth.`;
     return out;
   }
+  if (best.ask >= MAX_ASK) {
+    out.verdict = 'NO BET';
+    out.why = `${best.side} shows ${(100 * best.edge).toFixed(1)}c of edge, but at ${best.ask.toFixed(2)} you would stake ${(100 * best.ask).toFixed(0)}c to make ${(100 * (1 - best.ask)).toFixed(0)}c. Asks at ${MAX_ASK.toFixed(2)} and above made nothing at all across 227 recorded signals.`;
+    return out;
+  }
   if (best.size < SHARES) {
     out.verdict = 'NO BET';
     out.why = `${best.side} has ${(100 * best.edge).toFixed(1)}c of edge but only ${best.size} shares resting, under the ${SHARES} the backtest assumed.`;
@@ -275,6 +286,6 @@ createServer((req, res) => {
   res.end('not found');
 }).listen(PORT, '127.0.0.1', () => {
   console.log(`live signal on http://127.0.0.1:${PORT}`);
-  console.log(`  entry zone w+${ZONE_FROM}s..w+${ZONE_TO}s, margin ${MARGIN}, fee rate ${RATE}, ${SHARES} shares`);
+  console.log(`  entry zone w+${ZONE_FROM}s..w+${ZONE_TO}s, margin ${MARGIN}, ask under ${MAX_ASK}, fee rate ${RATE}, ${SHARES} shares`);
   console.log(`  reading ${LIVE_DIR} (no market connections of its own)`);
 });

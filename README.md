@@ -118,8 +118,9 @@ node src/live_signal.mjs --once     print the current state as JSON and exit
 - **The arithmetic is `src/settlement_core.mjs`** - the same module the backtest in `settlement_strategy.mjs`
   uses, not a copy of it. A tool that scored live windows with different maths from the backtest that justified
   it would not be measuring the thing that was measured.
-- **It only offers BUY between w+180s and w+360s**, and only at 4c of edge after the window's own fee with at
-  least 10 shares resting. Those numbers are the backtest's, not taste: see "the entry zone" below.
+- **It only offers BUY between w+180s and w+360s**, and only at 4c of edge after the window's own fee, with at
+  least 10 shares resting and an ask **under 0.85**. Those numbers are the backtest's, not taste: see "the entry
+  zone" and "why it will not pay 0.85" below.
 - **Every call is written to `data/signals.jsonl` the moment it is made** and scored against the outcome once the
   window settles, so the page can show what it called and whether it was right. A signal tool nobody can check
   is worth nothing.
@@ -139,6 +140,18 @@ usually resting because it is wrong.
 The quote it fills against is 0.12 s old at the median (p90 0.29 s, worst 4.2 s) with 848 shares behind it at the
 median, and in 215 qualifying signals the offer was never gone a second later - so the backtest is filling at
 prices that were really there, conservatively.
+
+### Why it will not pay 0.85 or more
+
+`node src/ask_bands.mjs`. In the entry zone at this margin, asks of 0.85-1.00 are 227 of 809 signals and return
+**+0.0001 a share** - a profit factor of 1.00, bootstrap -0.058 to +0.049. A quarter of all the work for nothing.
+The mechanism is plain: at a 0.90 ask you stake 90c to make 10c, so you need better than 90% just to break even,
+and the measured rate is 89.9%. Dropping that band takes the other 582 signals from +0.0507 to **+0.0704** a
+share and lifts the bootstrap floor from +0.0148 to **+0.0252**.
+
+The opposite guess - that the edge belongs to favourites and cheap signals are a leak - is wrong, and worth
+saying because the tool's first live call was a 0.44 near-coinflip that lost. The 0.30-0.55 band is the *best* of
+the five (+0.1616 a share, profit factor 1.96, bootstrap +0.0787 to +0.2725). Cheap signals stay.
 
 **What it cannot tell you:** the sample is 16 days. The gate in `NEXT_STEPS.md` asks for 1,000 bets before any of
 this counts as proven and the best cell has 357. The page says so, in those words.

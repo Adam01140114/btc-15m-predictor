@@ -356,6 +356,14 @@ three-minute band; a bot trading every window drowns it in fees, and the gate th
 two can never drift apart, it reads the recorder's day files rather than opening its own connections, and it
 writes every call it makes to `data/signals.jsonl` and scores it when the window settles.
 
+**The price ceiling (`src/ask_bands.mjs`).** The tool's first live call was a 0.44 near-coinflip that lost, which
+raised the fair question of whether the edge belongs to favourites. It does not - the 0.30-0.55 band is the best
+of the five (+0.1616 a share, bootstrap +0.0787 to +0.2725). The band that earns nothing is 0.85-1.00: 227 of 809
+signals at +0.0001 a share, profit factor 1.00, bootstrap -0.058 to +0.049, because at a 0.90 ask you stake 90c
+to make 10c and need better than 90% to break even against a measured 89.9%. `live_signal.mjs` will not pay 0.85
+or more; that takes the remaining 582 signals from +0.0507 to +0.0704 a share and the bootstrap floor from
++0.0148 to +0.0252, for 28% fewer calls to act on.
+
 **Still open, and it should stay open:** 16 days, 357 bets in the widest cell, 7 of 33 cells with a bootstrap
 range above zero where ~3 would clear by chance - the contiguity of the hump and the independent z=3.93 are what
 carry this, not the cell count. Keep recording; the sample is the binding constraint, and it is the one thing
