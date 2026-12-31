@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Serves the live signal tool on http://127.0.0.1:8137, so it is there when a window is, rather than only while
+  somebody remembers to start it.
+
+  It reads the recorder's day files and opens no market connections of its own, so it cannot compete with
+  com.btc15m.recorder for a socket. ProcessType Standard, not Interactive: unlike the recorder it has no socket
+  to drain on time, and the recorder's priority should stay above it (see com.btc15m.recorder.plist for what
+  being starved of CPU did to the recording on Dec 30, 2026).
+
+  Install:  cp com.btc15m.signal.plist ~/Library/LaunchAgents/
+            launchctl load ~/Library/LaunchAgents/com.btc15m.signal.plist
+  Stop:     launchctl unload ~/Library/LaunchAgents/com.btc15m.signal.plist
+  Note:     launchctl kickstart does NOT re-read this file after an edit - bootout, then bootstrap.
+  Log:      tail -f ~/Library/Logs/btc-15m/signal.log
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.btc15m.signal</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/platnm</string>
+    <key>USER</key>
+    <string>platnm</string>
+    <key>LOGNAME</key>
+    <string>platnm</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/bin:/usr/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/Users/platnm/Documents/btc-15m-predictor/src/live_signal.mjs</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/platnm/Documents/btc-15m-predictor</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Standard</string>
+  <key>StandardOutPath</key>
+  <string>/Users/platnm/Library/Logs/btc-15m/signal.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/platnm/Library/Logs/btc-15m/signal.log</string>
+</dict>
+</plist>
