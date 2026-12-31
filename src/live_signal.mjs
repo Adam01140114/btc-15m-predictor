@@ -248,8 +248,11 @@ function state() {
   out.why = `${best.side} at ${best.ask.toFixed(2)} costs ${(100 * best.cost).toFixed(1)}c with the fee, against a ${(100 * best.prob).toFixed(1)}% chance of paying out: ${(100 * best.edge).toFixed(1)}c of edge, with ${best.size} shares resting.`;
   // One call per window, written the moment it is made, so what it said cannot be revised afterwards.
   if (!calls.has(w)) {
+    // The rule is written down with the call. The thresholds have changed once already (4c to 10c on Dec 31,
+    // 2026) and a log that does not say which rule made each call cannot be read later.
     recordCall({ w, at: out.scoredAt, called: new Date().toISOString(), side: best.side, ask: best.ask,
-      cost: best.cost, prob: best.prob, edge: best.edge, size: best.size, rate });
+      cost: best.cost, prob: best.prob, edge: best.edge, size: best.size, rate,
+      rule: { from: ZONE_FROM, to: ZONE_TO, margin: MARGIN, maxAsk: MAX_ASK, shares: SHARES } });
   }
   out.called = calls.get(w) || null;
   return out;
