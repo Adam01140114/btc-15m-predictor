@@ -369,6 +369,20 @@ An automated bot is the only way to act within seconds. A person in the app is t
   only outward sign was that one figure. If it starts climbing, look at what else is running on this Mac before
   suspecting the feed.
 
+- **A live pid is not a running recorder** (Dec 31, 2026, ~12 min lost). The in-process watchdog saw both feeds
+  go silent, logged `exiting so launchd restarts with fresh connections`, and then `process.exit(1)` hung. The
+  process stayed alive in state `S` at 0% CPU with every timer stopped: no feeds, no status writes, nothing
+  recorded, and from the outside a perfectly healthy launchd job with a live pid. Node's exit sequence can block
+  on flushing its streams, and once it does no later timer fires either, so the `setTimeout` guard that was meant
+  to force the exit hung with it. Two fixes, both general:
+  `record_live.mjs` now ends itself with `process.kill(process.pid, 'SIGKILL')` - a synchronous syscall nothing
+  can block - after its two `writeFileSync` calls have put the second and the status file on disk; and
+  `keepalive.mjs` no longer judges the recorder only by how old its status file is. If both price feeds have been
+  silent for `DEAD_MIN` (15) minutes while that file stays punctual, the recorder is writing but recording
+  nothing, and the job is restarted. One dead feed while the other still records is deliberately *not* a restart,
+  because the recorder caps those itself. `src/test_recorder.mjs` drives the real keepalive over all five states;
+  the "writing but both feeds silent" case produces no output at all on the old build.
+
 ## Not worth more time (already tested, no edge)
 
 - More model complexity (boosted trees, averaging), and ETH, futures-premium, open-interest and long/short inputs: accuracy within ±0.1 percentage point.

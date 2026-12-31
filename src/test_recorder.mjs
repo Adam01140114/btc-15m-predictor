@@ -6,12 +6,13 @@
 //   4. The real recorder for ~90 s in a throwaway folder: every kind of record appears, status.json is written, and
 //      an old day file is gzipped (and reads back the same).
 // Usage: node src/test_recorder.mjs [--offline]   (--offline skips 2 and 4)
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, statSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+const HERE = fileURLToPath(new URL('.', import.meta.url));
 import { timeMs, parseWindows, parseBook, bookKey, parseSettlement, completeBrtiSeconds, latencyStats, eventsUrl, settlementUrl, brtiUrl, isoSec } from './us_market.mjs';
 import { readLiveRecords, liveDayFiles } from './live_files.mjs';
 
@@ -99,6 +100,50 @@ if (!OFFLINE) {
     kinds.bn >= 1000, out.split('\n').filter((l) => /compressed|gzip/.test(l)));
   check('recorder: no unexpected errors', !/unexpected error|failed:/.test(out), out.split('\n').filter((l) => /error|failed/i.test(l)).slice(0, 5));
   rmSync(dir, { recursive: true, force: true });
+}
+
+// ---------- 5. the outside watchdog's decisions (keepalive.mjs) ----------
+// Dec 31, 2026: the recorder's own watchdog logged "exiting so launchd restarts", then process.exit(1) hung and
+// it stayed alive with every timer stopped, recording nothing. launchd saw a live pid; the keepalive saw a status
+// file that was still being rewritten and logged a warning rather than restarting anything. These drive the real
+// script as its launchd job does, over the five states it has to tell apart. Case B fails on any build whose
+// keepalive only looks at how old the status file is.
+{
+  const realHome = process.env.HOME;
+  const realLogPath = join(realHome, 'Library', 'Logs', 'btc-15m', 'keepalive.log');
+  const realLogBefore = existsSync(realLogPath) ? statSync(realLogPath).mtimeMs : 0;
+  const ka = mkdtempSync(join(tmpdir(), 'btc15m-keepalive-'));
+  const dir = join(ka, 'data', 'live');
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(join(ka, 'src'), { recursive: true });
+  mkdirSync(join(ka, 'Library', 'Logs', 'btc-15m'), { recursive: true });
+  writeFileSync(join(ka, 'src', 'keepalive.mjs'), readFileSync(join(HERE, 'keepalive.mjs')));
+
+  const decide = (updatedAgoSec, bn, bri) => {
+    writeFileSync(join(dir, 'status.json'), JSON.stringify({
+      updated: new Date(Date.now() - updatedAgoSec * 1000).toISOString(),
+      secondsSinceLast: { bn, bri }, warnings: [] }));
+    rmSync(join(dir, 'keepalive.json'), { force: true });
+    const r = spawnSync(process.execPath, [join(ka, 'src', 'keepalive.mjs'), '--dry-run'],
+      { encoding: 'utf8', env: { ...process.env, HOME: ka }, timeout: 30000 });
+    return (r.stdout || '') + (r.stderr || '');
+  };
+
+  const wouldRestart = (out) => /restarting com\.btc15m\.recorder/.test(out);
+  const healthy = decide(30, 0, 2);
+  check('keepalive: a recorder that is writing and receiving is left alone', !wouldRestart(healthy) && healthy.trim() === '', healthy);
+  const wedged = decide(30, 1200, 1210);
+  check('keepalive: writing its status file but both feeds silent 20 min counts as stopped', wouldRestart(wedged) && /recording nothing/.test(wedged), wedged);
+  const oneFeed = decide(30, 1200, 2);
+  check('keepalive: one dead feed while the other records is not a restart (the recorder caps those itself)', !wouldRestart(oneFeed), oneFeed);
+  const early = decide(30, 540, 550);
+  check('keepalive: feeds silent under the deadline are left to the recorder\'s own watchdog', !wouldRestart(early), early);
+  const stale = decide(1200, 0, 2);
+  check('keepalive: a stale status file still counts as stopped', wouldRestart(stale), stale);
+  const realLog = join(realHome, 'Library', 'Logs', 'btc-15m', 'keepalive.log');
+  check('keepalive: the test wrote to its own log, not the real one',
+    !existsSync(realLog) || statSync(realLog).mtimeMs === realLogBefore, { realLog, realLogBefore });
+  rmSync(ka, { recursive: true, force: true });
 }
 
 console.log(`\n${passed} passed, ${failed.length} failed${failed.length ? ': ' + failed.join('; ') : ''}`);

@@ -391,7 +391,13 @@ function watchdog() {
   writeWatchdog(next);
   log(`watchdog: no ${quiet.map(([, n]) => n).join(' or ')} data for ${Math.round(Math.max(...quiet.map(([k]) => silentFor(k))) / 6e3) / 10} min; exiting so launchd restarts with fresh connections (restart ${next.restarts})`);
   try { flushSecond(); status(); } catch { /* exiting anyway */ }
-  setTimeout(() => process.exit(1), 200);
+  // SIGKILL, not process.exit. Dec 31, 2026: this line logged "exiting so launchd restarts", and then the
+  // process stayed alive for as long as it took a person to look - state S, 0% CPU, every timer stopped,
+  // recording nothing, with launchd and the keepalive both still seeing a live pid. Node's exit sequence can
+  // block on flushing its streams, and once it does, no later timer fires either, so a setTimeout backstop
+  // would hang with it. SIGKILL is a synchronous syscall that nothing can block, and the two synchronous
+  // writeFileSync calls above have already put the second and the status file on disk.
+  process.kill(process.pid, 'SIGKILL');
 }
 
 const every = (ms, fn) => { let busy = false; setInterval(async () => { if (busy) return; busy = true; try { await fn(); } catch (e) { log(`${fn.name} failed: ${e.message}`); } finally { busy = false; } }, ms); };

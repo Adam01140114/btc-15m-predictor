@@ -34,6 +34,10 @@ const STATE = join(DIR, 'keepalive.json');
 const LOG = join(process.env.HOME, 'Library', 'Logs', 'btc-15m', 'keepalive.log');
 const LABEL = process.env.KEEPALIVE_LABEL || 'com.btc15m.recorder';
 const STALE_MS = Math.max(6, Number(process.env.STALE_MIN) || 12) * 60e3;
+// A fresh status file only proves the recorder's timers are running, not that anything is being recorded. If
+// both price feeds have been silent this long while the file stays punctual, the in-process watchdog has had
+// its 5 minutes and failed, so this restarts the job anyway. Well clear of that watchdog's own deadline.
+const DEAD_MS = Math.max(8, Number(process.env.DEAD_MIN) || 15) * 60e3;
 const DRY = process.argv.includes('--dry-run');
 
 function log(...a) {
@@ -71,7 +75,13 @@ async function main() {
 
   // Writing within the window: nothing to do, bar any warning the recorder is raising about itself. Say something
   // only if this had been complaining or the recorder is, so a healthy recorder leaves no log at all.
-  if (staleFor !== null && staleFor < STALE_MS) {
+  // Both feeds silent for DEAD_MS while the status file stays fresh: writing, but recording nothing.
+  const silence = status?.secondsSinceLast || {};
+  const bnDead = Number(silence.bn) * 1000, briDead = Number(silence.bri) * 1000;
+  const feedsDead = Number.isFinite(bnDead) && Number.isFinite(briDead)
+    && Math.min(bnDead, briDead) >= DEAD_MS ? Math.min(bnDead, briDead) : null;
+
+  if (staleFor !== null && staleFor < STALE_MS && feedsDead === null) {
     const next = { ...state };
     if (state.downSince) {
       const mins = ((now - state.downSince) / 60e3).toFixed(0);
@@ -99,9 +109,11 @@ async function main() {
     return;
   }
 
-  const why = staleFor === null
-    ? `no status file at ${STATUS}`
-    : `status file ${(staleFor / 60e3).toFixed(1)} min old (over ${STALE_MS / 60e3})`;
+  const why = feedsDead !== null
+    ? `status file is current, but both price feeds have been silent ${(feedsDead / 60e3).toFixed(1)} min (over ${DEAD_MS / 60e3}) - writing, but recording nothing`
+    : staleFor === null
+      ? `no status file at ${STATUS}`
+      : `status file ${(staleFor / 60e3).toFixed(1)} min old (over ${STALE_MS / 60e3})`;
 
   // Not loaded at all means somebody unloaded it, and kickstart cannot help. That needs a person.
   if (pid === null) {
@@ -114,8 +126,9 @@ async function main() {
     return;
   }
 
-  const downSince = state.downSince || (Number.isFinite(updated) ? updated : now);
-  log(`${why}; recorder ${pid ? `running as pid ${pid} but not writing` : 'not running'} - restarting ${LABEL}`);
+  const downSince = state.downSince
+    || (feedsDead !== null ? now - feedsDead : Number.isFinite(updated) ? updated : now);
+  log(`${why}; recorder ${pid ? `running as pid ${pid}` : 'not running'} - restarting ${LABEL}`);
 
   if (DRY) { log('--dry-run: not restarting'); return; }
 
