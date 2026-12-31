@@ -20,6 +20,7 @@
 //   - Prices are the GLOBAL book. The US book was never recorded live (NEXT_STEPS step 1b).
 import { takerFee } from '../web/core.js';
 import { loadRecording } from './live_replay_core.mjs';
+import { span as spanOf, priorVol, probUp as probUpCore } from './settlement_core.mjs';
 
 const arg = (name, dflt) => { const i = process.argv.indexOf('--' + name); return i > 0 ? Number(process.argv[i + 1]) : dflt; };
 const SHARES = arg('shares', 10), BOOT = arg('boot', 2000);
@@ -31,9 +32,6 @@ const log = (...a) => console.log(...a);
 const f4 = (x) => (x === null || x === undefined || Number.isNaN(x) ? '   --   ' : (x >= 0 ? '+' : '') + x.toFixed(4));
 const mean = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
 const quant = (a, p) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.min(s.length - 1, Math.floor(p * s.length))] : null; };
-// Normal CDF, Abramowitz and Stegun 26.2.17.
-const NORM = (z) => { const t = 1 / (1 + 0.2316419 * Math.abs(z)), d = 0.3989423 * Math.exp(-z * z / 2);
-  const p = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274)))); return z > 0 ? 1 - p : p; };
 
 log('Reading the recording...');
 const { secs, settled } = await loadRecording();
@@ -42,7 +40,7 @@ const px = new Map();
 for (const [s, b] of secs) { const p = b.c ?? b.bid ?? null; if (p) px.set(s, p); }
 log(`  ${settled.length} settled windows, ${px.size} priced seconds`);
 
-const span = (from, to) => { let n = 0, s = 0; for (let t = from; t < to; t++) { const p = px.get(t); if (p) { s += p; n++; } } return { sum: s, n, mean: n ? s / n : null }; };
+const span = (from, to) => spanOf(px, from, to);
 
 // ------------------------------------------------------------------------------------------------------
 // Per window: the fixed opening reference, the pre-window volatility, and the true closing reference.
@@ -52,35 +50,19 @@ let skippedOpen = 0, skippedVol = 0, skippedClose = 0, mislabelled = 0;
 for (const [w, rec] of settled) {
   const open = span(w - 60, w);
   if (open.n < 45) { skippedOpen++; continue; }
-  let prev = null, ss = 0, nn = 0;
-  for (let t = w - 3600; t < w; t++) { const p = px.get(t); if (!p) continue; if (prev) { const lr = Math.log(p / prev); ss += lr * lr; nn++; } prev = p; }
-  if (nn < 1500) { skippedVol++; continue; }
+  const vol = priorVol(px, w);
+  if (!vol) { skippedVol++; continue; }
   const close = span(w + 840, w + 900);
   if (close.n < 45) { skippedClose++; continue; }
   if ((close.mean >= open.mean) !== rec.up) mislabelled++;
-  windows.push({ w, rec, up: rec.up, openRef: open.mean, sig: Math.sqrt(ss / nn), day: new Date(w * 1000).toISOString().slice(0, 10) });
+  windows.push({ w, rec, up: rec.up, openRef: open.mean, sig: vol.sig, day: new Date(w * 1000).toISOString().slice(0, 10) });
 }
 windows.sort((a, b) => a.w - b.w);
 log(`  ${windows.length} usable (skipped: ${skippedOpen} no opening minute, ${skippedVol} too few prior seconds, ${skippedClose} no closing minute)`);
 log(`  Binance references disagree with the official outcome in ${mislabelled} of them (${(100 * mislabelled / windows.length).toFixed(1)}%) - an error floor nothing here can beat\n`);
 const splitAt = windows[Math.floor(windows.length / 2)].w;
 
-// Probability the closing reference lands at or above the opening one, given only what is known at w+x.
-function probUp(win, x) {
-  const now = px.get(win.w + x);
-  if (!now) return null;
-  const seen = x > 840 ? span(win.w + 840, win.w + x) : { sum: 0, n: 0 };
-  const left = 60 - seen.n;            // closing seconds still unknown
-  if (left <= 0) return seen.sum / seen.n >= win.openRef ? 1 : 0;
-  // The rest of the closing minute has to average at least this much for Up to pay.
-  const need = (60 * win.openRef - seen.sum) / left;
-  // Spread of that average: the path runs from now until the close, and an average over a stretch of length T
-  // of a driftless path has standard deviation sigma*sqrt(T/3), not sigma*sqrt(T).
-  const toClose = Math.max(0, 840 - x);           // seconds until the closing minute starts
-  const over = Math.max(1, left);                 // length of the stretch being averaged
-  const sd = now * win.sig * Math.sqrt(toClose + over / 3);
-  return 1 - NORM((need - now) / (sd || 1e-9));
-}
+const probUp = (win, x) => probUpCore(px, win, x);
 
 // ------------------------------------------------------------------------------------------------------
 // Scoring.

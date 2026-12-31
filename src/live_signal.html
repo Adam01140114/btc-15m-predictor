@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BTC 15-minute signal</title>
+<style>
+  :root { --bg:#0e1116; --card:#171b22; --line:#262c36; --dim:#8b96a5; --fg:#e7ecf3;
+          --go:#2ecc71; --no:#5b6472; --warn:#f0b429; --bad:#e85a5a; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 ui-sans-serif,-apple-system,Segoe UI,Roboto,sans-serif; }
+  .wrap { max-width:760px; margin:0 auto; padding:18px 16px 56px; }
+  h1 { font-size:15px; font-weight:600; color:var(--dim); margin:0 0 14px; letter-spacing:.04em; text-transform:uppercase; }
+  .verdict { border-radius:14px; padding:22px 20px; text-align:center; border:1px solid var(--line); background:var(--card); }
+  .verdict .big { font-size:40px; font-weight:700; letter-spacing:-.02em; line-height:1.1; }
+  .verdict .why { color:var(--dim); margin-top:10px; font-size:14px; }
+  .go   { background:rgba(46,204,113,.10); border-color:rgba(46,204,113,.5); }
+  .go .big { color:var(--go); }
+  .wait { background:rgba(240,180,41,.07); border-color:rgba(240,180,41,.35); }
+  .wait .big { color:var(--warn); }
+  .bad  { background:rgba(232,90,90,.08); border-color:rgba(232,90,90,.4); }
+  .bad .big { color:var(--bad); }
+  .clock { margin:16px 0 0; height:8px; background:var(--card); border-radius:99px; overflow:hidden; border:1px solid var(--line); position:relative; }
+  .clock i { position:absolute; top:0; bottom:0; display:block; }
+  .clock .zone { background:rgba(46,204,113,.28); }
+  .clock .at { background:var(--fg); width:2px; }
+  .clocklab { display:flex; justify-content:space-between; color:var(--dim); font-size:12px; margin-top:6px; }
+  table { width:100%; border-collapse:collapse; margin-top:18px; font-variant-numeric:tabular-nums; }
+  th,td { text-align:right; padding:9px 10px; border-bottom:1px solid var(--line); }
+  th { color:var(--dim); font-weight:500; font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
+  th:first-child,td:first-child { text-align:left; }
+  tr.pick td { background:rgba(46,204,113,.09); }
+  tr.pick td:first-child { box-shadow:inset 3px 0 0 var(--go); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin-top:18px; }
+  .cell { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:11px 13px; }
+  .cell b { display:block; font-size:12px; color:var(--dim); font-weight:500; text-transform:uppercase; letter-spacing:.04em; }
+  .cell span { font-size:19px; font-variant-numeric:tabular-nums; }
+  footer { margin-top:24px; color:var(--dim); font-size:13px; border-top:1px solid var(--line); padding-top:14px; }
+  footer b { color:var(--warn); font-weight:600; }
+  .stale { color:var(--bad); }
+</style>
+<div class="wrap">
+  <h1>BTC 15-minute · live signal</h1>
+  <div id="v" class="verdict wait"><div class="big">…</div><div class="why">reading the recording</div></div>
+
+  <div class="clock">
+    <i class="zone" id="zone"></i><i class="at" id="at"></i>
+  </div>
+  <div class="clocklab"><span>window open</span><span id="tlab">—</span><span>settles</span></div>
+
+  <table>
+    <thead><tr><th>side</th><th>chance</th><th>ask</th><th>+fee</th><th>edge</th><th>resting</th></tr></thead>
+    <tbody id="sides"><tr><td colspan="6" style="text-align:center;color:var(--dim)">—</td></tr></tbody>
+  </table>
+
+  <div class="grid" id="grid"></div>
+
+  <div id="logwrap" style="display:none">
+    <h1 style="margin:26px 0 0">Calls it has made <span id="logsum" style="text-transform:none;letter-spacing:0"></span></h1>
+    <table><thead><tr><th>window</th><th>at</th><th>side</th><th>paid</th><th>chance</th><th>settled</th></tr></thead>
+    <tbody id="log"></tbody></table>
+  </div>
+
+  <p style="margin-top:18px"><a id="mkt" href="#" target="_blank" rel="noopener"
+     style="color:var(--go);text-decoration:none;font-size:14px">Open this window on Polymarket &rarr;</a>
+     <label style="float:right;color:var(--dim);font-size:13px;cursor:pointer">
+       <input type="checkbox" id="snd" checked> sound on a call</label></p>
+
+  <footer>
+    <b>Sixteen days of data, not a guarantee.</b> The entry zone and the 4&cent; threshold are what measured
+    positive over 1,236 recorded windows, with the 95% range above zero at w+240s and w+300s. The project's own
+    gate asks for 1,000 bets before this counts as proven and the best cell has 357. Size accordingly, and treat
+    a red <i>NO BET</i> as the normal state &mdash; it fires on roughly one window in six.
+  </footer>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const c = (x) => (x === null || x === undefined) ? '—' : (x >= 0 ? '+' : '') + (100 * x).toFixed(1) + 'c';
+const pct = (x) => (x === null || x === undefined) ? '—' : (100 * x).toFixed(1) + '%';
+const mmss = (s) => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+
+async function tick() {
+  let s;
+  try { s = await (await fetch('state.json', { cache: 'no-store' })).json(); }
+  catch { $('v').className = 'verdict bad'; $('v').querySelector('.big').textContent = 'OFFLINE';
+          $('v').querySelector('.why').textContent = 'the signal server is not answering'; return; }
+
+  const go = s.verdict && s.verdict.startsWith('BUY');
+  if (go && s.verdict !== lastVerdict) { beep(); loadLog(); }
+  lastVerdict = s.verdict;
+  if (s.market) $('mkt').href = s.market;
+  $('v').className = 'verdict ' + (go ? 'go' : s.verdict === 'WAIT' ? 'wait' : 'bad');
+  $('v').querySelector('.big').textContent = s.verdict || '—';
+  $('v').querySelector('.why').textContent = s.why || '';
+
+  const pc = (n) => (100 * n / 900).toFixed(2) + '%';
+  $('zone').style.left = pc(s.zone[0]); $('zone').style.width = pc(s.zone[1] - s.zone[0]);
+  $('at').style.left = pc(Math.min(900, s.x));
+  $('tlab').textContent = mmss(s.x) + ' elapsed · ' + mmss(Math.max(0, 900 - s.x)) + ' left';
+
+  const tb = $('sides');
+  if (!s.sides) { tb.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--dim)">no book for this window yet</td></tr>'; }
+  else {
+    tb.innerHTML = ['U', 'D'].map((k) => { const d = s.sides[k];
+      const pick = go && s.best === d.side;
+      return `<tr class="${pick ? 'pick' : ''}"><td>${d.side}</td><td>${pct(d.prob)}</td>`
+        + `<td>${d.ask === null ? '—' : d.ask.toFixed(2)}</td><td>${d.cost === null ? '—' : (100 * d.cost).toFixed(1) + 'c'}</td>`
+        + `<td style="color:${d.edge === null ? 'var(--dim)' : d.edge >= s.margin ? 'var(--go)' : d.edge > 0 ? 'var(--fg)' : 'var(--bad)'}">${c(d.edge)}</td>`
+        + `<td>${d.size === null ? '—' : Math.round(d.size)}</td></tr>`; }).join('');
+  }
+
+  const cells = [
+    ['settles against', s.openRef === null || s.openRef === undefined ? '—' : '$' + s.openRef.toFixed(2)],
+    ['price now', s.price === null || s.price === undefined ? '—' : '$' + s.price.toFixed(2)],
+    ['move since open', s.drift === null || s.drift === undefined ? '—' : (s.drift >= 0 ? '+' : '') + s.drift.toFixed(3) + '%'],
+    ['chance of UP', pct(s.pUp)],
+    ['recording lag', s.feedAge === null ? '—' : `<span class="${s.feedAge > 5 ? 'stale' : ''}">${s.feedAge}s</span>`],
+  ];
+  $('grid').innerHTML = cells.map(([k, v]) => `<div class="cell"><b>${k}</b><span>${v}</span></div>`).join('');
+}
+let lastVerdict = null;
+function beep() {
+  if (!$('snd').checked) return;
+  try {
+    const a = new (window.AudioContext || window.webkitAudioContext)();
+    [0, 0.18].forEach((t, i) => {
+      const o = a.createOscillator(), g = a.createGain();
+      o.frequency.value = i ? 1046 : 784; o.type = 'sine';
+      o.connect(g); g.connect(a.destination);
+      g.gain.setValueAtTime(0.0001, a.currentTime + t);
+      g.gain.exponentialRampToValueAtTime(0.25, a.currentTime + t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, a.currentTime + t + 0.16);
+      o.start(a.currentTime + t); o.stop(a.currentTime + t + 0.17);
+    });
+  } catch { /* no audio available */ }
+}
+
+async function loadLog() {
+  let d;
+  try { d = await (await fetch('log.json', { cache: 'no-store' })).json(); } catch { return; }
+  if (!d.rows.length) return;
+  $('logwrap').style.display = '';
+  const s = d.summary;
+  $('logsum').textContent = s.settled
+    ? `— ${s.won} of ${s.settled} settled right, ${(100 * s.perShare >= 0 ? '+' : '')}${(100 * s.perShare).toFixed(1)}c a share`
+    : `— ${s.calls} so far, none settled yet`;
+  $('log').innerHTML = d.rows.map((r) => {
+    const t = new Date(r.w * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const res = r.won === null ? '<span style="color:var(--dim)">open</span>'
+      : r.won ? `<span style="color:var(--go)">won +${(100 * r.pnl).toFixed(0)}c</span>`
+              : `<span style="color:var(--bad)">lost ${(100 * r.pnl).toFixed(0)}c</span>`;
+    return `<tr><td>${t}</td><td>w+${r.at}s</td><td>${r.side}</td><td>${r.ask.toFixed(2)}</td>`
+      + `<td>${(100 * r.prob).toFixed(0)}%</td><td>${res}</td></tr>`;
+  }).join('');
+}
+
+tick(); setInterval(tick, 1000);
+loadLog(); setInterval(loadLog, 15000);
+</script>

@@ -325,6 +325,42 @@ global-vs-US comparison was always where the edge was supposed to be.
 and costs nothing to compute. Putting it in the web tool would make the predictor materially more useful as an
 informational tool, which is what this project now is.
 
+## The lead-lag finding, and the live tool (Dec 31, 2026)
+
+Phase 2b's gate still fails on bet count, and the honest reading of Test 1 - the book is better calibrated than
+the model on average at w+120s, w+240s and w+360s - looked like it sank the whole thing. It does not, and the
+reason matters.
+
+Two measurements settled it, neither of which had been run:
+
+1. **The fills are real.** The book row the backtest buys against is 0.12 s old at the median (p90 0.29 s, worst
+   4.24 s), with 848 shares resting at the median and 77 at the 10th percentile. In 215 qualifying signals at
+   w+240s the offer was never gone a second later. The apparent edge is not a stale-snapshot artifact.
+2. **The model leads the book.** At w+240s, the side the probability favours rises **+1.59c** over the next 15
+   seconds, while sides at the *same ask level* that it does not favour **fall 0.40c**. Difference **1.99c**,
+   95% CI 1.00 to 2.98, **z = 3.93**. The ask-band matching is what makes this mean something: picking cheap
+   asks alone would show drift through ordinary mean reversion, and the control says it does not.
+
+So the book is not worse at the settlement arithmetic - it is **15 to 30 seconds late** incorporating it. Average
+calibration is the wrong statistic for a timing edge: it is dominated by the many windows where both are nearly
+right, while the margin filter fires on the ~17% where they disagree. And 2c of drift is wider than the ~1.1c
+taker fee, which is the first mechanism in this project with the right magnitude to pay for the fee - the
+microstructure finding (fee wider than the whole 1c spread) kills a strategy that pays the spread for its edge,
+not one whose edge is 2c of lead.
+
+That is also why this is a **tool for a person, not a bot**. The edge lives in ~17% of windows inside a
+three-minute band; a bot trading every window drowns it in fees, and the gate that governs an unattended bot
+(1,000 bets) is not the standard for a human choosing when to click.
+
+`src/live_signal.mjs` is that tool - see the README. It shares `src/settlement_core.mjs` with the backtest so the
+two can never drift apart, it reads the recorder's day files rather than opening its own connections, and it
+writes every call it makes to `data/signals.jsonl` and scores it when the window settles.
+
+**Still open, and it should stay open:** 16 days, 357 bets in the widest cell, 7 of 33 cells with a bootstrap
+range above zero where ~3 would clear by chance - the contiguity of the hump and the independent z=3.93 are what
+carry this, not the cell count. Keep recording; the sample is the binding constraint, and it is the one thing
+that fixes itself by waiting.
+
 ## Phase 3: Paper-trading bot (at least 30 days, only if Phase 2 passes)
 
 An automated bot is the only way to act within seconds. A person in the app is too slow, and pays about 5× the fee.

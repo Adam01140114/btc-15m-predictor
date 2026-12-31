@@ -101,6 +101,48 @@ The replay rebuilds the forming minute from the recorded seconds, so pre-open de
 
 If an edge shows up at sub-second speed, it could only be captured by an automated bot using the Polymarket US API, not by hand. App taker fees are 4–5× higher than API fees after the current rebate.
 
+## The live signal tool (`src/live_signal.mjs`)
+
+The thing the project is for. It watches the 15-minute window the market is running right now, works out the
+chance it settles Up, compares that with what the book is charging, and either says BUY or says nothing. It does
+not trade and it never will - a person reads it and decides.
+
+```
+node src/live_signal.mjs            serve on http://127.0.0.1:8137
+node src/live_signal.mjs --once     print the current state as JSON and exit
+```
+
+- **It opens no market connections.** It reads the day files `record_live.mjs` is already writing, so it cannot
+  compete with the recorder for a socket, and its view is the recorder's view - about a second behind the
+  exchange. If the recording stalls, the page says so instead of showing stale confidence.
+- **The arithmetic is `src/settlement_core.mjs`** - the same module the backtest in `settlement_strategy.mjs`
+  uses, not a copy of it. A tool that scored live windows with different maths from the backtest that justified
+  it would not be measuring the thing that was measured.
+- **It only offers BUY between w+180s and w+360s**, and only at 4c of edge after the window's own fee with at
+  least 10 shares resting. Those numbers are the backtest's, not taste: see "the entry zone" below.
+- **Every call is written to `data/signals.jsonl` the moment it is made** and scored against the outcome once the
+  window settles, so the page can show what it called and whether it was right. A signal tool nobody can check
+  is worth nothing.
+- `--port`, `--from`, `--to`, `--margin`, `--shares` override the defaults; `SIGNALS_FILE` redirects the log
+  (used by the tests so they never touch the real one).
+
+### Why that entry zone
+
+Over 1,236 recorded windows the measured per-share profit is positive with a 95% day-block bootstrap entirely
+above zero at w+240s and w+300s, in a smooth hump either side; w+480s to w+600s is flat and w+720s is clearly
+negative. The reason is in the book, not the maths. Matched on ask level, the side this probability favours rises
+**1.99c more over the next 15 seconds** than equally cheap sides it does not favour (z=3.93, 95% CI 1.00 to
+2.98c). The book is not worse at the arithmetic - it is about 15-30 seconds late, and 2c of drift is wider than
+the ~1.1c taker fee. Late in the window that reverses: the book has caught up, and an offer still resting is
+usually resting because it is wrong.
+
+The quote it fills against is 0.12 s old at the median (p90 0.29 s, worst 4.2 s) with 848 shares behind it at the
+median, and in 215 qualifying signals the offer was never gone a second later - so the backtest is filling at
+prices that were really there, conservatively.
+
+**What it cannot tell you:** the sample is 16 days. The gate in `NEXT_STEPS.md` asks for 1,000 bets before any of
+this counts as proven and the best cell has 357. The page says so, in those words.
+
 ## The web app (`web/`)
 
 A single page that works on a phone. It pulls live 1-minute candles from Binance's public data mirror and Polymarket's global order book.
